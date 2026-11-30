@@ -247,3 +247,15 @@
   .ai-connection-editor { flex: 1; }
   .ai-center h2 { font-size: 20px; }
 }
+.ai-cli-diagnostics dl { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px 12px; font-size: 12px; line-height: 1.65; }
+.ai-cli-diagnostics dt { color: var(--muted); }
+.ai-cli-diagnostics dd { margin: 0; min-width: 0; }
+.ai-cli-diagnostics code { display: block; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-cli-diagnostics ul { padding-left: 18px; }
+.ai-cli-diagnostics li + li { margin-top: 14px; }
+.ai-cli-diagnostics li p { margin-top: 6px; white-space: pre-wrap; }
+
+.ai-policy-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
+.ai-limit-field { display:flex; align-items:center; gap:8px; }
+.ai-limit-field input[type=checkbox] { width:auto; }
+.ai-limit-field input[type=number] { min-width:0; width:110px; }

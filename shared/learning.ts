@@ -1,7 +1,7 @@
 import type { Course, Document, KnowledgeChapter, KnowledgeRevision, LearningNote } from "./types.ts";
 
 export function chapterName(course: Course | undefined, doc: Pick<Document, "id" | "name">) {
-  return course?.displayNames?.[doc.id] || doc.name.replace(/\.(pdf|pptx?)$/i, "").replace(/_+/g, " ");
+  return course?.displayNames?.[doc.id] || stripDocumentExtension(doc.name).replace(/_+/g, " ");
 }
 
 export function courseSections(course: Course) {
@@ -51,3 +51,4 @@ export const chapterStateLabels: Record<string, string> = {
   queued: "未整理", reading: "读取中", summarizing: "汇总中", completed: "已整理",
   partial: "部分失败", failed: "整理失败", paused: "已暂停",
 };
+import { stripDocumentExtension } from "./formats.ts";

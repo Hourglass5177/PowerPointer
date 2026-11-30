@@ -1,3 +1,4 @@
+import { responseSignal } from "./content-stream.ts";
 import type { Express } from "express";
 import type { EventEmitter } from "node:events";
 import { z } from "zod";
@@ -20,12 +21,12 @@ export function researchRoutes(app: Express, research: ResearchService, external
   app.get("/api/research/:id", (req, res) => res.json(research.get(String(req.params.id))));
   app.post("/api/research/:id/stop", (req, res) => res.json(research.stop(String(req.params.id))));
   app.post("/api/research/:id/pause", (req, res) => res.json(research.stop(String(req.params.id), true)));
-  app.post("/api/research/:id/resume", (req, res) => res.json(research.resume(String(req.params.id), z.object({ message: z.string().max(12000).optional() }).parse(req.body || {}))));
+  app.post("/api/research/:id/resume", (req, res) => res.json(research.resume(String(req.params.id), z.object({ message: z.string().optional() }).parse(req.body || {}))));
   app.post("/api/research/:id/adopt", (req, res) => { const { index } = z.object({ index: z.number().int().min(0).max(1).default(0) }).parse(req.body || {}); res.json(research.adopt(String(req.params.id), index)); });
   app.get("/api/artifacts", (req, res) => res.json(artifacts.list(req.query.courseId ? String(req.query.courseId) : undefined, req.query.documentId ? String(req.query.documentId) : undefined, req.query.deleted === "true")));
   app.get("/api/artifacts/:id", (req, res) => res.json(artifacts.get(String(req.params.id))));
-  app.post("/api/artifacts/:id/copy", (req, res) => { const a = artifacts.get(String(req.params.id)); const input = z.object({ title: z.string().trim().min(1).max(200), text: z.string().max(200000) }).parse(req.body); res.json(artifacts.create({ runId: a.runId, courseId: a.courseId, documentId: a.documentId, kind: a.kind, sources: a.sources, ...input })); });
-  app.patch("/api/artifacts/:id", (req, res) => res.json(artifacts.edit(String(req.params.id), z.object({ version: z.number().int().positive(), title: z.string().trim().min(1).max(200).optional(), text: z.string().max(200000).optional() }).parse(req.body))));
+  app.post("/api/artifacts/:id/copy", (req, res) => { const a = artifacts.get(String(req.params.id)); const input = z.object({ title: z.string().trim().min(1), text: z.string() }).parse(req.body); res.json(artifacts.create({ runId: a.runId, courseId: a.courseId, documentId: a.documentId, kind: a.kind, sources: a.sources, ...input })); });
+  app.patch("/api/artifacts/:id", (req, res) => res.json(artifacts.edit(String(req.params.id), z.object({ version: z.number().int().positive(), title: z.string().trim().min(1).optional(), text: z.string().optional() }).parse(req.body))));
   app.delete("/api/artifacts/:id", (req, res) => res.json(artifacts.remove(String(req.params.id))));
   app.post("/api/artifacts/:id/restore", (req, res) => res.json(artifacts.remove(String(req.params.id), true)));
   app.get("/api/artifacts/:id/versions", (req, res) => res.json(artifacts.versions(String(req.params.id))));
@@ -42,9 +43,9 @@ export function researchRoutes(app: Express, research: ResearchService, external
   });
   app.get("/api/ai/tools", (_req, res) => res.json({ web: external.web(), mcp: external.list() }));
   app.put("/api/ai/tools/web", async (req, res) => res.json(await external.saveWeb(req.body)));
-  app.post("/api/ai/tools/web/check", async (_req, res) => res.json(await external.search("Brave Search API", AbortSignal.timeout(30000))));
+  app.post("/api/ai/tools/web/check", async (_req, res) => res.json(await external.search("Brave Search API", responseSignal(res))));
   app.post("/api/ai/tools/mcp", async (req, res) => res.json(await external.save(undefined, req.body)));
   app.put("/api/ai/tools/mcp/:id", async (req, res) => res.json(await external.save(String(req.params.id), req.body)));
-  app.post("/api/ai/tools/mcp/:id/discover", async (req, res) => res.json(await external.discover(String(req.params.id))));
+  app.post("/api/ai/tools/mcp/:id/discover", async (req, res) => res.json(await external.discover(String(req.params.id), responseSignal(res))));
   app.delete("/api/ai/tools/mcp/:id", (req, res) => { external.remove(String(req.params.id)); res.json({ ok: true }); });
 }

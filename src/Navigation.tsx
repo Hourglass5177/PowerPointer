@@ -2,12 +2,10 @@ import { useEffect, useRef } from "react";
 import type { Reader } from "./useReader.ts";
 import { renderUrl } from "./api.ts";
 import { Tool } from "./controls.tsx";
+import { useSelectedListScroll } from "./useSelectedListScroll.ts";
 export function Navigation({ r }: { r: Reader }) {
-  const current = useRef<HTMLButtonElement>(null);
+  const thumbnails = useSelectedListScroll(`${r.doc?.id}:${r.doc?.pages}:${r.searchOpen}`);
   const search = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    current.current?.scrollIntoView({ block: "nearest" });
-  }, [r.doc?.page]);
   useEffect(() => {
     if (r.searchOpen) search.current?.focus();
   }, [r.searchOpen]);
@@ -68,7 +66,7 @@ export function Navigation({ r }: { r: Reader }) {
                     checked={r.extraPages.includes(result.page)}
                     disabled={
                       !r.extraPages.includes(result.page) &&
-                      r.extraPages.length >= 2
+                      false
                     }
                     onChange={(e) =>
                       r.setExtraPages((p) =>
@@ -85,10 +83,9 @@ export function Navigation({ r }: { r: Reader }) {
           )}
         </div>
       ) : (
-        <div className="thumbnails" aria-label="缩略图导航">
+        <div ref={thumbnails} className="thumbnails" aria-label="缩略图导航">
           {Array.from({ length: r.doc.pages }, (_, i) => i + 1).map((n) => (
             <button
-              ref={n === r.doc!.page ? current : undefined}
               key={n}
               aria-label={`跳到第 ${n} 页`}
               aria-current={n === r.doc!.page ? "page" : undefined}

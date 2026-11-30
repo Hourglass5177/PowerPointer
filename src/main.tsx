@@ -1,3 +1,4 @@
+import { SelectionPanel } from "./SelectionPanel.tsx";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "katex/dist/katex.min.css";
@@ -6,6 +7,7 @@ import { useReader } from "./useReader.ts";
 import { PdfReader } from "./PdfReader.tsx";
 import { WorkspaceSidebar } from "./WorkspaceSidebar.tsx";
 import { OverviewWorkspace } from "./OverviewWorkspace.tsx";
+import { useOverview } from "./useOverview.ts";
 import { MaterialsWorkspace } from "./MaterialsWorkspace.tsx";
 import { HistoryWorkspace } from "./HistoryWorkspace.tsx";
 import { CreateCourse } from "./CreateCourse.tsx";
@@ -28,9 +30,10 @@ import { ResearchWorkspace } from "./ResearchWorkspace.tsx";
 import { MindMapWorkspace } from "./MindMapWorkspace.tsx";
 import ManualPage from "./ManualPage.tsx";
 import { useManual } from "./useManual.ts";
-import { requestResearch, type ResearchRequest } from "./research.ts";
+import { type ResearchRequest } from "./research.ts";
 import "./ai.css";
 import { chapterName } from "../shared/learning.ts";
+import { documentAccept, textFormat, presentationFormat, pageNumberLabel } from "../shared/formats.ts";
 import type { LearningNote } from "../shared/types.ts";
 import type { PointerRequest } from "./selection.ts";
 import "./power-pointer.css";
@@ -57,6 +60,7 @@ function App() {
   const manual = useManual();
   const r = useReader();
   const reading = useReadingWindows(r);
+  const overview = useOverview(r, reading);
   const notes = useNotes(r, reading.notesVersion);
   const [sideView, setSideView] = useState<"chat" | "notes">("chat");
   const [expanded, setExpanded] = useState(false), [guide, setGuide] = useState(false);
@@ -83,7 +87,7 @@ function App() {
     const requested = (event: Event) =>
       setPointerMenu((event as CustomEvent<PointerRequest>).detail);
     const dismiss = (event: PointerEvent) => {
-      if (!(event.target as HTMLElement).closest(".pointer-menu"))
+      if (!(event.target as HTMLElement).closest('.pointer-menu,[data-explanation-overlay="selection"]'))
         setPointerMenu(undefined);
     };
     window.addEventListener("pointer:request", requested);
@@ -102,6 +106,7 @@ function App() {
     window.addEventListener("pointer:research", open);
     return () => window.removeEventListener("pointer:research", open);
   }, []);
+  const [settingsSection, setSettingsSection] = useState("connections");
   const [settings, setSettings] = useState(false),
     [showJobs, setShowJobs] = useState(false),
     [scale, setScale] = useState(1),
@@ -126,19 +131,20 @@ function App() {
   const chatWidth = expanded && windowWidth >= 1200 ? 600 : Math.max(320, Math.min(520, savedChatWidth));
   const [mobileChat, setMobileChat] = useState(false),
     [navOverlay, setNavOverlay] = useState(false);
+  const navReturnFocus = useRef<HTMLElement | null>(null);
   const narrow = windowWidth < 900;
   useEffect(() => {
     setNavOverlay(false);
   }, [windowWidth < 1200]);
   const showChat = narrow ? mobileChat : chatOpen;
-  const showNav = windowWidth >= 1200 ? navOpen && !(expanded && r.workspaceView === "reading") : navOverlay;
+  const showNav = windowWidth >= 1200 ? navOpen : navOverlay;
   const openNotes = (id?: string) => {
     r.setWorkspaceView("reading"); setSideView("notes"); setExpanded(false);
     if (narrow) setMobileChat(true); else setChatOpen(true);
     if (id) notes.open(id);
   };
   useEffect(() => {
-    const connection = () => setSettings(true);
+    const connection = (e: Event) => { setSettingsSection((e as CustomEvent<string>).detail === "guide-presets" ? "guide-presets" : "connections"); setSettings(true); };
     const chat = () => { setSideView("chat"); if (narrow) setMobileChat(true); else setChatOpen(true); };
     const open = (event: Event) => openNotes((event as CustomEvent<string>).detail);
     const save = (event: Event) => r.guard(async () => {
@@ -159,11 +165,14 @@ function App() {
   const closeNav = () => {
     if (windowWidth >= 1200) setNavOpen(false);
     setNavOverlay(false);
-    requestAnimationFrame(() =>
-      document
-        .querySelector<HTMLButtonElement>('[aria-label="切换导航"]')
-        ?.focus(),
-    );
+    const target = navReturnFocus.current; navReturnFocus.current = null;
+    requestAnimationFrame(() => (target?.isConnected ? target :
+      (target?.matches(".guide-sources-trigger") ? document.querySelector<HTMLButtonElement>(".guide-sources-trigger") : null) ||
+      document.querySelector<HTMLButtonElement>('[aria-label="切换导航"]'))?.focus());
+  };
+  const openOverviewSources = () => {
+    navReturnFocus.current = document.activeElement as HTMLElement;
+    if (windowWidth >= 1200) setNavOpen(true); else setNavOverlay(true);
   };
   useEffect(() => {
     if (manual.route || !showNav || windowWidth >= 1200) return;
@@ -223,8 +232,8 @@ function App() {
     );
   };
   const actions: Record<ReadingAction, () => void> = {
-    text: () => r.setPointerMode("read"),
-    box: () => r.setPointerMode("box"),
+    text: () => r.setPointerMode(r.pointerMode === "read" ? "none" : "read"),
+    box: () => r.setPointerMode(r.pointerMode === "box" ? "none" : "box"),
     search: openSearch,
     jump: () => {
       pageField.current?.focus();
@@ -232,8 +241,6 @@ function App() {
     },
     previous: () => stepPage(-1),
     next: () => stepPage(1),
-    up: () => pageScroll()?.scrollBy({ top: -60, behavior: "instant" }),
-    down: () => pageScroll()?.scrollBy({ top: 60, behavior: "instant" }),
     top: () => pageScroll()?.scrollTo({ top: 0, behavior: "instant" }),
     bottom: () =>
       pageScroll()?.scrollTo({
@@ -262,7 +269,7 @@ function App() {
       const target = e.target instanceof HTMLElement ? e.target : document.body;
       const openDetails = Array.from(
         document.querySelectorAll<HTMLDetailsElement>("details[open]"),
-      ).filter((el) => el.getClientRects().length > 0);
+      ).filter((el) => el.getClientRects().length > 0 && !el.closest("[inert]"));
       if (e.key === "Escape") {
         const detail =
           target.closest<HTMLDetailsElement>("details[open]") ||
@@ -288,7 +295,7 @@ function App() {
           )
         )
           return;
-        else if (r.workspaceView === "reading" && r.boxMode) {
+        else if (r.workspaceView === "reading" && r.pointerMode !== "none") {
           r.setBoxMode(false);
           focusReader();
         } else if (window.getSelection()?.toString())
@@ -404,6 +411,7 @@ function App() {
         <>
           <WorkspaceSidebar
             r={r}
+            overview={overview}
             progress={reading.knowledgeProgress}
             onCreate={() => {
               setCreating(true);
@@ -423,23 +431,12 @@ function App() {
           )}
         </>
       )}
+      {!showNav && <aside className="sidebar-rail" aria-label="导航入口"><button aria-label="切换导航" title="展开导航" aria-expanded="false" aria-controls="workspace-navigation" onClick={() => { navReturnFocus.current = document.activeElement as HTMLElement; windowWidth >= 1200 ? setNavOpen(true) : setNavOverlay(true); }}><Icon name="sidebar" size={19} /></button></aside>}
       <div
         className="workspace-body"
         inert={showNav && windowWidth < 1200 ? true : undefined}
       >
         <header className="reading-toolbar">
-          <button
-            aria-label="切换导航"
-            aria-expanded={showNav}
-            onClick={() => {
-              setExpanded(false);
-              windowWidth >= 1200
-                ? setNavOpen(!navOpen)
-                : setNavOverlay(!navOverlay);
-            }}
-          >
-            <Icon name="list" size={19} />
-          </button>
           <nav className="workspace-tabs" aria-label="工作区">
             {(Object.entries(workspaceLabels) as [WorkspaceView, string][]).map(
               ([view, label]) => (
@@ -491,7 +488,7 @@ function App() {
               <div className="reader-tools">
                 <button
                   disabled={!r.doc}
-                  aria-pressed={!r.boxMode}
+                  aria-pressed={r.pointerMode === "read"}
                   onClick={actions.text}
                   title="选字 (V)"
                   aria-keyshortcuts="V"
@@ -503,11 +500,11 @@ function App() {
                   disabled={!r.doc}
                   aria-pressed={r.boxMode}
                   onClick={actions.box}
-                  title="框选 (B)"
+                  title="选框 (B)"
                   aria-keyshortcuts="B"
                 >
                   <Icon name="box" size={16} />
-                  <span>框选</span>
+                  <span>选框</span>
                 </button>
                 <button
                   disabled={!r.doc}
@@ -595,7 +592,7 @@ function App() {
         <input
           ref={r.fileInput}
           type="file"
-          accept=".pdf,.ppt,.pptx,application/pdf"
+          accept={documentAccept}
           hidden
           onChange={(e) => {
             setShowJobs(true);
@@ -641,6 +638,7 @@ function App() {
                   pageArrival={r.pageArrival}
                   onPageStep={stepPage}
                   boxMode={r.boxMode}
+                  selectionEnabled={r.pointerMode !== "none"}
                   notes={notes.notes}
                   onNote={openNotes}
                   selections={r.sourceHighlight?.documentId === r.docId && r.sourceHighlight.page === r.doc.page ? r.sourceHighlight.rects : undefined}
@@ -658,7 +656,7 @@ function App() {
                   onScale={setScale}
                   onSelect={(text, area, anchor, rects) => {
                     if (text.trim() || area) {
-                      r.setBoxMode(false);
+
                       const selection = {
                         id: crypto.randomUUID(),
                         kind: text.trim() ? "text" as const : "rectangle" as const,
@@ -701,8 +699,8 @@ function App() {
             <div className="page-controls">
               <Tool
                 icon="left"
-                title="上一页 (← / Page Up)"
-                shortcut="ArrowLeft PageUp"
+                title="上一页 (↑ / ← / Page Up)"
+                shortcut="ArrowUp ArrowLeft PageUp"
                 disabled={!r.doc || r.doc.page === 1}
                 onClick={actions.previous}
               />
@@ -748,8 +746,8 @@ function App() {
               </label>
               <Tool
                 icon="right"
-                title="下一页 (→ / Page Down)"
-                shortcut="ArrowRight PageDown"
+                title="下一页 (↓ / → / Page Down)"
+                shortcut="ArrowDown ArrowRight PageDown"
                 disabled={!r.doc || r.doc.page === r.doc.pages}
                 onClick={actions.next}
               />
@@ -770,7 +768,9 @@ function App() {
                   {r.doc.indexedPages < r.doc.pages && (
                     <p>无文字的页面可使用图像问答。</p>
                   )}
-                  {r.doc.sourceFormat && r.doc.sourceFormat !== "pdf" && (
+                  <p>{pageNumberLabel(r.doc.sourceFormat)}</p>
+                  {r.doc.importNotices?.map(notice => <p key={notice}>{notice}</p>)}
+                  {presentationFormat(r.doc.sourceFormat) && (
                     <p>静态阅读，动画和视频不播放。</p>
                   )}
                   {r.doc.importEngine === "libreoffice" && (
@@ -849,7 +849,9 @@ function App() {
           <OverviewWorkspace
             key={r.courseId}
             r={r}
-            windows={reading}
+            overview={overview}
+            sourcesVisible={showNav}
+            onOpenSources={openOverviewSources}
             onCreate={() => setCreating(true)}
           />
         )}
@@ -865,112 +867,12 @@ function App() {
         {r.workspaceView === "history" && <HistoryWorkspace r={r} />}
         {r.workspaceView === "research" && <ResearchWorkspace key={r.courseId || r.docId} r={r} request={researchRequest} onConsumed={() => setResearchRequest(undefined)} />}
       </div>
-      <ReadingWindows controller={reading} r={r} />
+      <ReadingWindows controller={reading} r={r} hideSettings={!!pointerMenu} />
       {creating && <CreateCourse r={r} onClose={() => setCreating(false)} />}
-      {pointerMenu && (
-        <div
-          className="pointer-menu"
-          role="menu"
-          aria-label="选区操作"
-          onKeyDown={(e) => {
-            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key))
-              return;
-            e.preventDefault();
-            const items = Array.from(
-              e.currentTarget.querySelectorAll<HTMLButtonElement>("button"),
-            );
-            const index = items.indexOf(
-              document.activeElement as HTMLButtonElement,
-            );
-            items[
-              e.key === "Home"
-                ? 0
-                : e.key === "End"
-                  ? items.length - 1
-                  : (index + (e.key === "ArrowUp" ? -1 : 1) + items.length) %
-                    items.length
-            ]?.focus();
-          }}
-          style={{
-            left: Math.max(
-              8,
-              Math.min(windowWidth - 230, pointerMenu.position.x),
-            ),
-            top: Math.max(
-              8,
-              Math.min(window.innerHeight - 270, pointerMenu.position.y),
-            ),
-          }}
-        >
-          {pointerMenu.imageOnly ? (
-            <>
-              <p>图片或扫描内容请框选</p>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  r.setPointerMode("box");
-                  setPointerMenu(undefined);
-                }}
-              >
-                开始框选
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                role="menuitem"
-                autoFocus
-                onClick={() => {
-                  if (!r.requireAI()) return;
-                  const request = pointerMenu;
-                  setPointerMenu(undefined);
-                  window.getSelection()?.removeAllRanges();
-                  r.guard(() => reading.open(request));
-                }}
-                className="pointer-explain"
-                aria-label={`弹窗解释，使用 ${reading.modelFor(pointerMenu)}`}
-              >
-                弹窗解释
-                <small>使用 {reading.modelFor(pointerMenu)}</small>
-              </button>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  if (!r.requireAI()) return;
-                  const request = pointerMenu;
-                  setPointerMenu(undefined);
-                  window.getSelection()?.removeAllRanges();
-                  r.guard(() => reading.open(request, false));
-                }}
-              >
-                换模型后解释…
-              </button>
-              <button role="menuitem" onClick={() => {
-                const request = pointerMenu; setPointerMenu(undefined);
-                r.guard(async () => { const note = await notes.create({ anchor: request.selection }); window.getSelection()?.removeAllRanges(); openNotes(note.id); });
-              }}>记笔记</button>
-              <button role="menuitem" onClick={() => { const selection = pointerMenu.selection; setPointerMenu(undefined); window.getSelection()?.removeAllRanges(); requestResearch({ selection, goal: selection.text ? `深入解释并核查这段内容：${selection.text.slice(0, 1000)}` : "分析这个选区中的内容，核对条件与依据，并整理结论。" }); }}>围绕选区研究</button>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  const request = pointerMenu;
-                  setPointerMenu(undefined);
-                  r.guard(async () => {
-                    await r.addReference(request.selection);
-                    setSideView("chat");
-                    if (narrow) setMobileChat(true);
-                    else setChatOpen(true);
-                    window.getSelection()?.removeAllRanges();
-                    r.input.current?.focus();
-                  });
-                }}
-              >
-                对话引用
-              </button>
-            </>
-          )}
-        </div>
-      )}
+      {pointerMenu && <SelectionPanel key={pointerMenu.selection.id} request={pointerMenu} r={r} reading={reading}
+        dismiss={() => setPointerMenu(undefined)}
+        onNote={async () => { const note = await notes.create({anchor:pointerMenu.selection}); window.getSelection()?.removeAllRanges(); openNotes(note.id); }}
+        onReference={async () => { await r.addReference(pointerMenu.selection); setSideView("chat"); if(narrow)setMobileChat(true); else setChatOpen(true); window.getSelection()?.removeAllRanges(); r.input.current?.focus(); }} />}
       {showJobs && r.jobs.length > 0 && (
         <section className="import-tray" aria-label="导入任务">
           <div className="pane-heading">
@@ -1002,6 +904,7 @@ function App() {
                   </small>
                 </div>
                 {j.error && <p className="turn-error">{j.error}</p>}
+                {j.notices?.map(notice => <p key={notice}>{notice}</p>)}
                 <div className="job-actions">
                   {["queued", "processing"].includes(j.state) ? (
                     <button
@@ -1023,7 +926,7 @@ function App() {
                       >
                         重试
                       </button>
-                      {j.format !== "pdf" && r.office.libreoffice && (
+                      {j.format !== "pdf" && !textFormat(j.format) && r.office.libreoffice && (
                         <button
                           title="排版可能存在差异"
                           onClick={() =>
@@ -1037,7 +940,7 @@ function App() {
                   ) : (
                     <button
                       onClick={() => {
-                        if (j.documentId) r.setDocId(j.documentId);
+                        if (j.documentId) r.openDocument(j.documentId);
                         setShowJobs(false);
                       }}
                     >
@@ -1112,7 +1015,7 @@ function App() {
                 onClick={() => setSettings(false)}
               />
             </div>
-            <AIConnectionCenter r={r} environment={<ConnectionSetup r={r} onGuide={() => { setSettings(false); setGuide(true); }} />} />
+            <AIConnectionCenter r={r} initialTab={settingsSection} environment={<ConnectionSetup r={r} onGuide={() => { setSettings(false); setGuide(true); }} />} />
           </section>
         </div>
       )}

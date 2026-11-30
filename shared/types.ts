@@ -1,3 +1,4 @@
+import type { AIExecutionPolicy, ModelCapacity } from "./ai-policy.ts";
 export type Scope = "page" | "nearby" | "full";
 export type Rect = [number, number, number, number];
 export type TurnState =
@@ -5,6 +6,7 @@ export type TurnState =
   | "generating"
   | "completed"
   | "stopped"
+  | "paused"
   | "failed"
   | "unknown";
 export interface Document {
@@ -18,25 +20,31 @@ export interface Document {
   rotation: number;
   zoom: number;
   fitMode?: "page" | "width" | "custom";
-  sourceFormat?: "pdf" | "ppt" | "pptx";
-  importEngine?: "pdf" | "powerpoint" | "libreoffice";
+  sourceFormat?: import("./formats.ts").DocumentFormat;
+  importEngine?: import("./formats.ts").ConversionEngine;
+  importNotices?: string[];
+  renderVersion?: string;
   createdAt: string;
   hiddenRecent?: boolean;
   openedAt?: string;
 }
-export type ImportEngine = "powerpoint" | "libreoffice";
+export type ImportEngine = Exclude<import("./formats.ts").ConversionEngine, "pdf">;
 export interface ImportJob {
   id: string;
   name: string;
   hash: string;
-  format: "pdf" | "ppt" | "pptx";
+  format: import("./formats.ts").DocumentFormat;
   state: "queued" | "processing" | "completed" | "failed" | "cancelled";
   engine?: ImportEngine | "pdf";
   documentId?: string;
   error?: string;
+  notices?: string[];
   createdAt: string;
 }
 export interface Conversation {
+  contextVersion?: string;
+  kind?: "chat" | "guide";
+  guideRevisionId?: string;
   readingSeed?: ReadingSeed;
   id: string;
   documentId: string;
@@ -70,6 +78,8 @@ export interface AIModel {
   connectionName?: string;
   capabilities?: { vision: boolean | "unknown"; tools: boolean | "unknown"; reasoning: boolean | "unknown" };
   contextWindow?: number;
+  capacity?: ModelCapacity;
+  execution?: AIExecutionPolicy;
   custom?: boolean;
   favorite?: boolean;
 }
@@ -114,6 +124,7 @@ export interface QuestionSnapshot {
   aiContext?: import("./ai.ts").AIContext;
 }
 export interface Source {
+  coverage?: "full" | "excerpt";
   id: string;
   documentId: string;
   page: number;
@@ -125,6 +136,10 @@ export interface Source {
   deleted?: boolean;
 }
 export interface Turn {
+  contextVersion?: string;
+  startedAt?: string;
+  progress?: TurnProgress;
+  guideRevisionId?: string;
   id: string;
   conversationId: string;
   question: string;
@@ -149,6 +164,14 @@ export interface Turn {
   durationMs?: number;
 }
 
+export interface TurnProgress {
+  stage: "queued" | "materials" | "background" | "compressing" | "connecting" | "thinking" | "reading" | "reviewing" | "answering";
+  detail?: string;
+  completed?: number;
+  total?: number;
+  updatedAt: string;
+}
+
 export interface SelectionRef {
   id: string;
   kind: "rectangle" | "text" | "answer";
@@ -166,7 +189,7 @@ export interface SelectionRef {
 export type AISettings = Pick<
   QuestionSnapshot,
   "model" | "reasoningEffort" | "webSearch" | "agentTools" | "connectionId" | "assistantId" | "textOnly" | "assistantSnapshot"
->;
+> & { execution?: AIExecutionPolicy; capacity?: ModelCapacity };
 export interface CourseFile {
   path: string;
   hash: string;
@@ -191,6 +214,7 @@ export interface Course {
   files: CourseFile[];
   documentIds: string[];
   selectedDocumentIds: string[];
+  documentOrder?: "filename" | "manual";
   createdAt: string;
   updatedAt: string;
   changes: DirectoryChange[];
@@ -220,6 +244,7 @@ export interface KnowledgeChapter {
   summaryCompleted?: number;
 }
 export interface KnowledgeSnapshot {
+  kind?: "guide";
   capturedAt: string;
   summary: string;
   chapters: { documentId: string; title: string; summary: string }[];
@@ -236,6 +261,24 @@ export interface KnowledgePage {
   sources: Source[];
 }
 export interface KnowledgeRevision {
+  conversationId?: string;
+  requestTurnId?: string;
+  sourceTurnId?: string;
+  requestId?: string;
+  baseRevisionId?: string;
+  publication?: "draft" | "adopted";
+  questions?: import("./guide.ts").GuideQuestion[];
+  reviewSessionId?: string;
+  qualityIssues?: string[];
+  retries?: (import("./ai-errors.ts").AIRetryStatus & { sessionId: string; key: string; title: string })[];
+  guide?: import("./guide.ts").GuideSnapshot;
+  tasks?: import("./guide.ts").GuideTask[];
+  coverage?: import("./guide.ts").GuideCoverage[];
+  kind?: "guide";
+  analyzedDocumentIds?: string[];
+  notices?: string[];
+  elapsedMs?: number;
+  calls?: number;
   overviewChapters?: KnowledgeChapter[];
   courseSessionId?: string;
   baseCheckpoint?: ReadingSeed;
@@ -259,7 +302,7 @@ export interface KnowledgeRevision {
   mode?: "chapters" | "course" | "overview";
   force?: boolean;
   cacheVersion?: string;
-  phase?: "framework" | "reading" | "chapter" | "overview";
+  phase?: "framework" | "reading" | "chapter" | "overview" | "preparing" | "planning" | "analyzing" | "synthesizing" | "reviewing";
   activeDocumentId?: string;
   resultVersion?: number;
   updatedAt?: string;
@@ -280,7 +323,9 @@ export interface ContextSnapshot {
   createdAt: string;
 }
 export interface ReadingSession {
-  forkFrom?: { threadId: string; turnId: string; connectionId: string; model: string };
+  revision?: number;
+  contextVersion?: string;
+  forkFrom?: { threadId: string; turnId: string; connectionId: string; model: string; contextVersion?: string };
   readingSeed?: ReadingSeed;
   threadId?: string;
   connectionId?: string;
@@ -306,6 +351,8 @@ export interface ReadingSession {
 }
 /** An immutable, completed boundary. Never points at an in-flight turn. */
 export interface ReadingSeed {
+  contextVersion?: string;
+  level?: "course" | "document" | "conversation" | "reading";
   createdAt?: string;
   sessionId: string;
   through: number;
@@ -321,6 +368,7 @@ export interface ReadingSeed {
   compressed?: boolean;
 }
 export interface KnowledgeReadTurn {
+  evidence?: string[];
   id: string;
   key: string;
   prompt: string;
@@ -330,9 +378,18 @@ export interface KnowledgeReadTurn {
   answer: string;
   state: "pending" | "completed" | "failed";
   runtimeTurnId?: string;
+  requestPending?: boolean;
   error?: string;
 }
 export interface KnowledgeReadSession {
+  guide?: import("./guide.ts").GuideSnapshot;
+  workerSessionIds?: string[];
+  level?: "course" | "document" | "conversation" | "reading";
+  ownerId?: string;
+  cacheKey?: string;
+  rootSessionId?: string;
+  notices?: string[];
+  analyzedDocumentIds?: string[];
   chapterResults?: KnowledgeChapter[];
   portableMemory?: { through: number; text: string };
   id: string;
@@ -411,6 +468,7 @@ export const stateLabels: Record<TurnState, string> = {
   generating: "生成中",
   completed: "完成",
   stopped: "已停止",
+  paused: "已暂停",
   failed: "失败",
   unknown: "结果未确认",
 };

@@ -28,15 +28,10 @@ export function mindMapChildren(nodes: MindMapNode[], parentId: string) {
 }
 
 export function mindMapDescendants(nodes: MindMapNode[], id: string): Set<string> {
-  const found = new Set([id]);
-  const visit = (parentId: string) => {
-    for (const child of mindMapChildren(nodes, parentId)) {
-      if (found.has(child.id)) continue;
-      found.add(child.id);
-      visit(child.id);
-    }
-  };
-  visit(id);
+  const children = new Map<string, string[]>();
+  for (const node of nodes) if (node.parentId) { const list = children.get(node.parentId) || []; list.push(node.id); children.set(node.parentId, list); }
+  const found = new Set<string>(), stack = [id];
+  while (stack.length) { const next = stack.pop()!; if (found.has(next)) continue; found.add(next); for (const child of children.get(next) || []) stack.push(child); }
   return found;
 }
 
@@ -48,21 +43,13 @@ export function visibleMindMapNodes(nodes: MindMapNode[], rootId: string) {
     children.push(node);
     byParent.set(node.parentId, children);
   }
-  const visible: MindMapNode[] = [];
-  const visit = (id: string) => {
-    const node = nodes.find((item) => item.id === id);
-    if (!node) return;
-    visible.push(node);
-    if (!node.collapsed)
-      for (const child of byParent.get(id) || []) visit(child.id);
-  };
-  visit(rootId);
+  const visible: MindMapNode[] = [], byId = new Map(nodes.map(node => [node.id, node])), seen = new Set<string>(), stack = [rootId];
+  while (stack.length) { const id = stack.pop()!, node = byId.get(id); if (!node || seen.has(id)) continue; seen.add(id); visible.push(node); if (!node.collapsed) for (const child of (byParent.get(id) || []).toReversed()) stack.push(child.id); }
   return visible;
 }
 
 export function validateMindMapNodes(nodes: MindMapNode[], rootId: string) {
-  if (!nodes.length || nodes.length > 300)
-    throw Error("思维导图节点数量必须在 1 到 300 之间");
+  if (!nodes.length) throw Error("思维导图至少需要一个根节点");
   const ids = new Set(nodes.map((node) => node.id));
   if (ids.size !== nodes.length) throw Error("思维导图包含重复节点");
   const roots = nodes.filter((node) => !node.parentId);
@@ -74,19 +61,8 @@ export function validateMindMapNodes(nodes: MindMapNode[], rootId: string) {
       throw Error("节点的父级不存在");
     if (node.parentId === node.id) throw Error("节点不能连接到自身");
   }
-  const visiting = new Set<string>(),
-    visited = new Set<string>();
-  const visit = (id: string) => {
-    if (visiting.has(id)) throw Error("思维导图不能包含循环连接");
-    if (visited.has(id)) return;
-    visiting.add(id);
-    for (const child of mindMapChildren(nodes, id)) visit(child.id);
-    visiting.delete(id);
-    visited.add(id);
-  };
-  visit(rootId);
-  if (visited.size !== nodes.length)
-    throw Error("所有节点都必须连接到根节点");
+  const connected = mindMapDescendants(nodes, rootId);
+  if (connected.size !== nodes.length) throw Error("所有节点都必须连接到根节点，且不能包含循环连接");
 }
 
 export function layoutMindMap(nodes: MindMapNode[], rootId: string) {
@@ -101,18 +77,8 @@ export function layoutMindMap(nodes: MindMapNode[], rootId: string) {
   }
   const positions = new Map<string, MindMapPosition>();
   const spanCache = new Map<string, number>();
-  const span = (id: string): number => {
-    if (spanCache.has(id)) return spanCache.get(id)!;
-    const value = Math.max(
-      1,
-      (children.get(id) || []).reduce(
-        (sum, child) => sum + span(child.id),
-        0,
-      ),
-    );
-    spanCache.set(id, value);
-    return value;
-  };
+  for (const node of visible.toReversed()) spanCache.set(node.id, Math.max(1, (children.get(node.id) || []).reduce((sum, child) => sum + (spanCache.get(child.id) || 1), 0)));
+  const span = (id: string) => spanCache.get(id) || 1;
   const root = visible.find((node) => node.id === rootId);
   if (!root) return positions;
   positions.set(rootId, {
@@ -134,16 +100,14 @@ export function layoutMindMap(nodes: MindMapNode[], rootId: string) {
     side: -1 | 1,
     top: number,
   ) => {
-    const branchSpan = span(node.id);
-    const centerY = top + (branchSpan * MIND_MAP_ROW_GAP) / 2;
-    positions.set(node.id, {
-      x: side * depth * MIND_MAP_BRANCH_GAP - MIND_MAP_NODE_WIDTH / 2,
-      y: centerY - MIND_MAP_NODE_HEIGHT / 2,
-    });
-    let cursor = top;
-    for (const child of children.get(node.id) || []) {
-      placeBranch(child, depth + 1, side, cursor);
-      cursor += span(child.id) * MIND_MAP_ROW_GAP;
+    const stack = [{ node, depth, top }];
+    while (stack.length) {
+      const current = stack.pop()!, branchSpan = span(current.node.id);
+      positions.set(current.node.id, { x: side * current.depth * MIND_MAP_BRANCH_GAP - MIND_MAP_NODE_WIDTH / 2, y: current.top + branchSpan * MIND_MAP_ROW_GAP / 2 - MIND_MAP_NODE_HEIGHT / 2 });
+      let cursor = current.top;
+      const pending = [];
+      for (const child of children.get(current.node.id) || []) { pending.push({ node: child, depth: current.depth + 1, top: cursor }); cursor += span(child.id) * MIND_MAP_ROW_GAP; }
+      for (const child of pending.toReversed()) stack.push(child);
     }
   };
   const placeSide = (items: MindMapNode[], side: -1 | 1) => {
@@ -168,13 +132,9 @@ export function mindMapBounds(positions: Map<string, MindMapPosition>) {
       width: MIND_MAP_NODE_WIDTH,
       height: MIND_MAP_NODE_HEIGHT,
     };
-  const minX = Math.min(...values.map((value) => value.x));
-  const minY = Math.min(...values.map((value) => value.y));
-  const maxX = Math.max(
-    ...values.map((value) => value.x + MIND_MAP_NODE_WIDTH),
-  );
-  const maxY = Math.max(
-    ...values.map((value) => value.y + MIND_MAP_NODE_HEIGHT),
-  );
+  const minX = values.reduce((n, value) => Math.min(n, value.x), Infinity);
+  const minY = values.reduce((n, value) => Math.min(n, value.y), Infinity);
+  const maxX = values.reduce((n, value) => Math.max(n, value.x + MIND_MAP_NODE_WIDTH), -Infinity);
+  const maxY = values.reduce((n, value) => Math.max(n, value.y + MIND_MAP_NODE_HEIGHT), -Infinity);
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }

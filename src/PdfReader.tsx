@@ -10,6 +10,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = worker;
 type Props = {
   doc: Document;
   boxMode: boolean;
+  selectionEnabled?: boolean;
   selection?: Rect;
   selections?: Rect[];
   notes?: LearningNote[];
@@ -31,6 +32,7 @@ type Props = {
 export function PdfReader({
   doc,
   boxMode,
+  selectionEnabled = false,
   selection,
   selections,
   notes = [],
@@ -357,7 +359,7 @@ export function PdfReader({
       const pdfRect = normalizedRect(viewport.convertToPdfPoint(left, top), viewport.convertToPdfPoint(right, bottom));
       if (!rects.some(r => r.every((v, i) => Math.abs(v - pdfRect[i]) < .5))) rects.push(pdfRect);
     }
-    const limited = rects.slice(0, 300);
+    const limited = rects;
     return { rects: limited, rect: limited.length ? [Math.min(...limited.map(r => r[0])), Math.min(...limited.map(r => r[1])), Math.max(...limited.map(r => r[2])), Math.max(...limited.map(r => r[3]))] as Rect : undefined };
   };
   return (
@@ -377,7 +379,7 @@ export function PdfReader({
           }}
           data-testid="pdf-page"
           onContextMenu={(e) => {
-            if (busy) return;
+            if (busy || !selectionEnabled) return;
             const selected = selectedOrBlock(e, e.currentTarget);
             e.preventDefault();
             requestPointer({
@@ -425,14 +427,14 @@ export function PdfReader({
                   ),
                   { x: e.clientX, y: e.clientY },
                 );
-            } else if (!boxMode && e.button === 0 && !(e.target as HTMLElement).closest(".page-note-marker")) {
+            } else if (selectionEnabled && !boxMode && e.button === 0 && !(e.target as HTMLElement).closest(".page-note-marker")) {
               const s = window.getSelection();
               if (
                 s?.toString().trim() &&
                 s.anchorNode &&
                 surface.current?.contains(s.anchorNode)
               )
-                { const geometry = selectionGeometry(); onSelect(s.toString().slice(0, 12000), geometry.rect, { x: e.clientX, y: e.clientY + 12 }, geometry.rects); }
+                { const geometry = selectionGeometry(); onSelect(s.toString(), geometry.rect, { x: e.clientX, y: e.clientY + 12 }, geometry.rects); }
             }
           }}
         >

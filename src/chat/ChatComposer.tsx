@@ -1,3 +1,5 @@
+import { BufferedTextarea } from "../BufferedInput.tsx";
+import { effortNames } from "../../shared/ai.ts";
 import {
   useEffect,
   useLayoutEffect,
@@ -17,16 +19,6 @@ const scopeInfo = {
   page: ["当前页", "整页图像、选区及附加页面"],
   nearby: ["附近页", "当前页及前后各两页的文字"],
   full: ["整份课件检索", "按问题检索相关页面，可用工具继续查阅"],
-};
-const effortNames: Record<string, string> = {
-  none: "不额外思考",
-  minimal: "极轻量",
-  low: "轻量",
-  medium: "标准",
-  high: "深入",
-  xhigh: "更深入",
-  max: "最高",
-  ultra: "极深",
 };
 function Popup({
   title,
@@ -306,12 +298,11 @@ export function ChatComposer({ r }: { r: Reader }) {
         </div>
       )}
       <div className="composer-box">
-        <textarea
+        <BufferedTextarea key={`${r.docId}:${r.conversationId}`}
           ref={r.input}
           aria-label="向课件提问"
           placeholder={r.active ? "可以先写下一个问题…" : "针对课件提问…"}
           value={r.question}
-          maxLength={6000}
           onChange={(e) => r.setQuestion(e.target.value)}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => {
@@ -367,7 +358,7 @@ export function ChatComposer({ r }: { r: Reader }) {
               disabled={
                 r.sending ||
                 !r.question.trim() ||
-                !r.conversationId ||
+                !r.canChat ||
                 r.connectionLost
               }
               onClick={() => void r.send()}

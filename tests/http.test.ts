@@ -6,6 +6,7 @@ import path from "node:path";
 import os from "node:os";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
+import { Store } from "../server/store.ts";
 test("本地接口：导入、去重、索引、页面图、跨站/越界/跨文档拒绝（无模型调用）", async () => {
   const temporary = mkdtempSync(path.join(os.tmpdir(), "lecture-http-"));
   const probe = net.createServer();
@@ -90,9 +91,17 @@ test("本地接口：导入、去重、索引、页面图、跨站/越界/跨文
     assert.equal(image.status, 200);
     assert.equal(image.headers.get("content-type"), "image/png");
     assert.ok((await image.arrayBuffer()).byteLength > 1000);
-    const conv = (await (
-      await post(`/api/documents/${one.id}/conversations`, {})
-    ).json()) as any;
+    assert.equal((await post(`/api/documents/${one.id}/conversations`, {})).status, 409);
+    assert.deepEqual(await (await get(`/api/documents/${one.id}/conversations`)).json(), []);
+    const invalidFirst = await post("/api/turns", { question: "invalid first question", snapshot: { documentId: one.id, conversationId: "", page: 9999, rotation: 0, scope: "page" } });
+    assert.equal(invalidFirst.status, 400);
+    assert.deepEqual(await (await get(`/api/documents/${one.id}/conversations`)).json(), []);
+    // Seed an answered history to test cross-document rejection without invoking AI.
+    const fixtureStore = new Store(temporary);
+    const conv = { id: randomUUID(), documentId: one.id, title: "已发送的问题", createdAt: new Date().toISOString() };
+    fixtureStore.put("conversation", conv);
+    fixtureStore.put("turn", { id: randomUUID(), conversationId: conv.id, question: conv.title, answer: "已有回答", state: "completed", createdAt: conv.createdAt, snapshot: { documentId: one.id, conversationId: conv.id, page: 1, rotation: 0, scope: "page", selectedText: "", extraPages: [], images: [], sources: [] } });
+    fixtureStore.close();
     const mismatch = await post("/api/turns", {
       question: "must never invoke AI",
       snapshot: {

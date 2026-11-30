@@ -145,6 +145,13 @@ input, textarea, select { border-color: #d4d8cf; background: var(--paper); }
 .overview-framework h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .overview-framework .section-title { flex-wrap: wrap; gap: 8px; }
 .reading-seed-label { flex: none; line-height: 1.5; padding: 7px 12px; overflow-wrap: anywhere; }
+.background-editor { width: min(680px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); border: 1px solid var(--line); border-radius: 10px; padding: 28px; color: var(--text); background: var(--bg, #fff); }
+.background-editor::backdrop { background: #17221d66; }
+.background-editor h2 { font-size: 20px; margin: 0 0 12px; }
+.background-editor p { font-size: 13px; color: var(--muted); }
+.background-editor textarea { width: 100%; min-height: 280px; max-height: 55dvh; resize: vertical; padding: 14px; line-height: 1.7; font: inherit; margin: 12px 0 20px; box-sizing: border-box; }
+.background-editor .page-actions { justify-content: flex-end; }
+.reading-background-action { display: inline-block; margin-left: 8px; }
 .overview-page .reading-seed-label { padding: 6px 0; border: 0; }
 .chapter-content .page-actions { flex-wrap: wrap; margin-top: 12px; }
 .recent-notes { margin-top: 32px; border-top: 1px solid var(--line); padding-top: 24px; }
@@ -254,3 +261,5 @@ input, textarea, select { border-color: #d4d8cf; background: var(--paper); }
   .theme-row { flex-wrap: wrap; }
   .theme-row input { flex-basis: 60%; }
 }
+
+.reading-close-notice { position: fixed; right: 20px; bottom: 52px; z-index: 620; max-width: min(480px, calc(100vw - 40px)); padding: 12px 16px; background: var(--panel, #fff); color: var(--text, #333); border: 1px solid var(--line, #ddd); border-radius: 10px; box-shadow: 0 4px 20px #0002; }

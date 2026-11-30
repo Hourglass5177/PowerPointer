@@ -1,3 +1,4 @@
+import { memo, useCallback } from "react";
 import { useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -11,8 +12,11 @@ import { citedSources, portableAnswer } from "../../shared/chat.ts";
 import { answerMarkdown } from "../../shared/markdown.ts";
 import { Icon } from "../controls.tsx";
 import { Citation } from "./Citation.tsx";
+import { AnswerSources } from "./AnswerSources.tsx";
 import { requestSaveAnswer } from "../useNotes.ts";
 import { requestResearch } from "../research.ts";
+import { ShareBackground } from "../ShareBackground.tsx";
+import { TurnStatus } from "./TurnStatus.tsx";
 function CodeBlock({ children }: { children?: ReactNode }) {
   const ref = useRef<HTMLPreElement>(null),
     [copied, setCopied] = useState(false);
@@ -147,15 +151,8 @@ export function ChatMessage({
       </div>
       <div className="assistant-message">
         {t.state === "completed" && <button className="ai-review-answer" onClick={() => requestResearch({ mode: "review", reviewTurnId: t.id, selection: { id: crypto.randomUUID(), kind: "answer", documentId: t.snapshot.documentId, documentName: t.snapshot.sources[0]?.documentName, page: t.snapshot.page, rotation: t.snapshot.rotation, text: t.question, turnId: t.id }, goal: `核查这条回答的依据、推导和遗漏，区分一致点、分歧与待确认内容：${t.question}` })}>请另一模型核查</button>}
-        {t.snapshot.aiContext && <details className="ai-context-snapshot"><summary>本轮上下文 · {t.snapshot.aiContext.documentIds.length} 份资料 · {t.snapshot.aiContext.notes.length} 条笔记 · {t.snapshot.aiContext.history.length} 轮讨论</summary><p>{t.connectionName || t.connectionId || "Codex"} · {t.model} · {t.snapshot.textOnly ? "仅文本" : "含页面图像"}</p><p>助手：{t.snapshot.assistantSnapshot?.name || "课程讲解"}</p><pre>{t.snapshot.aiContext.memories.map(m => `${m.title}：${m.text}`).join("\n")}</pre>{t.snapshot.aiContext.history.length > 0 && <details><summary>发送的历史摘要（保留原记录）</summary><pre>{t.snapshot.aiContext.history.map((h, i, all) => `${h.question}\n${h.answer.slice(0, i < all.length - 4 ? 1200 : 5000)}`).join("\n\n")}</pre></details>}<details><summary>使用的笔记</summary><pre>{t.snapshot.aiContext.notes.slice(-12).map(n => `${n.title}\n${n.text.slice(0, 2000)}`).join("\n\n") || "无"}</pre></details></details>}
-        {t.state !== "completed" && (
-          <div className={`message-status ${t.state}`} role="status">
-            {["preparing", "generating"].includes(t.state) && (
-              <span className="status-dot" />
-            )}
-            {stateLabels[t.state]}
-          </div>
-        )}
+        {t.snapshot.aiContext && <details className="ai-context-snapshot"><summary>本轮上下文 · {t.snapshot.aiContext.documentIds.length} 份资料 · {t.snapshot.aiContext.notes.length} 条笔记 · {t.snapshot.aiContext.history.length} 轮讨论</summary><p>{t.connectionName || t.connectionId || "Codex"} · {t.model} · {t.snapshot.textOnly ? "仅文本" : "含页面图像"}</p><p>助手：{t.snapshot.assistantSnapshot?.name || "课程讲解"}</p><pre>{t.snapshot.aiContext.memories.map(m => `${m.title}：${m.text}`).join("\n")}</pre>{t.snapshot.aiContext.history.length > 0 && <details><summary>完整历史</summary><pre>{t.snapshot.aiContext.history.map((h, i, all) => `${h.question}\n${h.answer}`).join("\n\n")}</pre></details>}<details><summary>使用的笔记</summary><pre>{t.snapshot.aiContext.notes.map(n => `${n.title}\n${n.text}`).join("\n\n") || "无"}</pre></details></details>}
+        <TurnStatus turn={t} />
         {!!t.tools?.length && (
           <details
             className="tool-activity"
@@ -210,6 +207,7 @@ export function ChatMessage({
         <div
           className="answer answer-v2"
           onContextMenu={(e) => {
+                    if (r.pointerMode === "none") return;
             const text = selectedOrBlock(e, e.currentTarget);
             if (!text) return;
             e.preventDefault();
@@ -230,51 +228,15 @@ export function ChatMessage({
             });
           }}
         >
-          <Markdown
-            remarkPlugins={[remarkGfm, remarkMath]}
-            rehypePlugins={[rehypeKatex]}
-            urlTransform={(url) =>
-              url.startsWith("source:") ? url : safeLink(url)
-            }
-            components={{
-              a: ({ href, children }) => {
-                const source = href?.startsWith("source:")
-                  ? r.sources.get(href.slice(7))
-                  : undefined;
-                return source ? (
-                  <Citation source={source} navigate={navigate}>
-                    {children}
-                  </Citation>
-                ) : href && safeLink(href) ? (
-                  <a href={href} target="_blank" rel="noopener noreferrer">
-                    {children}
-                    <span className="external-mark">↗</span>
-                  </a>
-                ) : (
-                  <span>{children}</span>
-                );
-              },
-              img: () => null,
-              pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-            }}
-          >
-            {answerMarkdown(t.answer)}
-          </Markdown>
+          <MessageBody text={t.answer} sources={r.sources} navigate={navigate} />
         </div>
         {t.error && (
           <div className="message-error" role="alert">
             {t.error}
           </div>
         )}
-        {cited.length > 0 && (
-          <div className="answer-sources">
-            <span>来源</span>
-            {cited.map((s) => (
-              <Citation key={s.id} source={s} navigate={navigate} />
-            ))}
-          </div>
-        )}
-        {(t.answer || ["failed", "stopped", "unknown"].includes(t.state)) && (
+        <AnswerSources sources={cited} documents={r.documents} navigate={navigate} />
+        {(t.answer || ["failed", "stopped", "paused", "unknown"].includes(t.state)) && (
           <div className="message-actions">
             {t.answer && (
               <button
@@ -308,6 +270,7 @@ export function ChatMessage({
                 <Icon name="more" size={16} />
               </summary>
               <div className="popover-panel">
+                {t.state === "completed" && <ShareBackground turn={t} kind="turn" />}
                 {" "}
                 {t.state === "completed" && (
                   <button
@@ -319,13 +282,13 @@ export function ChatMessage({
                     重新回答
                   </button>
                 )}
-                {["failed", "stopped", "unknown"].includes(t.state) && (
+                {["failed", "stopped", "paused", "unknown"].includes(t.state) && (
                   <button
                     disabled={busy}
                     onClick={() => void r.retry(t, "retry")}
                   >
                     <Icon name="retry" size={16} />
-                    {t.state === "unknown" ? "核对结果并重试" : "重试"}
+                    {t.state === "paused" ? "继续" : t.state === "unknown" ? "核对结果并重试" : "重试"}
                   </button>
                 )}
                 {t.model && (
@@ -370,4 +333,41 @@ export function ChatMessage({
       </div>
     </article>
   );
+}
+
+const MemoMessageBody = memo(function MessageBody({text, sources, navigate}: {text: string; sources: Reader["sources"]; navigate: (n: number, id?: string, rect?: Rect) => void}) { return (          <Markdown
+            remarkPlugins={[remarkGfm, remarkMath]}
+            rehypePlugins={[rehypeKatex]}
+            urlTransform={(url) =>
+              url.startsWith("source:") ? url : safeLink(url)
+            }
+            components={{
+              a: ({ href, children }) => {
+                const source = href?.startsWith("source:")
+                  ? sources.get(href.slice(7))
+                  : undefined;
+                return source ? (
+                  <Citation source={source} navigate={navigate}>
+                    {children}
+                  </Citation>
+                ) : href && safeLink(href) ? (
+                  <a href={href} target="_blank" rel="noopener noreferrer">
+                    {children}
+                    <span className="external-mark">↗</span>
+                  </a>
+                ) : (
+                  <span className={href?.startsWith("source:") ? "citation-unavailable" : undefined} title={href?.startsWith("source:") ? "来源记录不可用，无法核实此引用" : undefined}>{children}</span>
+                );
+              },
+              img: () => null,
+              pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+            }}
+          >
+            {answerMarkdown(text)}
+          </Markdown>); }, (a,b) => a.text === b.text && a.sources === b.sources && a.navigate === b.navigate);
+
+function MessageBody(props: Parameters<typeof MemoMessageBody>[0]) {
+  const nav = useRef(props.navigate); nav.current = props.navigate;
+  const navigate = useCallback<typeof props.navigate>((...args) => nav.current(...args), []);
+  return <MemoMessageBody {...props} navigate={navigate} />;
 }

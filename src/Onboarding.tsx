@@ -3,6 +3,7 @@ import type { Reader } from "./useReader.ts";
 import type { Course } from "../shared/types.ts";
 import { api } from "./api.ts";
 import { Icon } from "./controls.tsx";
+import { documentFormatLabel } from "../shared/formats.ts";
 
 export async function connectFolder(r: Reader) {
   const choice = await api<{ root: string; grantId?: string }>("/folders/pick", { method: "POST" });
@@ -26,7 +27,7 @@ export function Welcome({ r, onGuide, onManual }: { r: Reader; onGuide: () => vo
     <h1>{r.course ? "从第一份课件开始" : "打开课件，留住你的理解"}</h1>
     <p>{r.course ? r.course.name : "在原页旁解释难点、记下思路，下次接着读。"}</p>
     <div className="welcome-entries">
-      <button className="welcome-entry" disabled={!r.ready || r.importing} onClick={() => { onGuide(); r.fileInput.current?.click(); }}><Icon name="open" size={25} /><strong>打开课件</strong><span>PDF、PPT 或 PPTX</span></button>
+      <button className="welcome-entry" disabled={!r.ready || r.importing} onClick={() => { onGuide(); r.fileInput.current?.click(); }}><Icon name="open" size={25} /><strong>打开课件</strong><span>{documentFormatLabel}</span></button>
       <button className="welcome-entry" disabled={!r.ready || busy} onClick={() => r.guard(async () => { setBusy(true); try { await connectFolder(r); onGuide(); } finally { setBusy(false); } })}><Icon name="slides" size={25} /><strong>连接课程文件夹</strong><span>选择文件，按章节组织</span></button>
       <button className="welcome-entry" disabled={!r.ready || busy} onClick={() => r.guard(sample)}><Icon name="steps" size={25} /><strong>{busy ? "正在准备…" : "体验示例"}</strong><span>用微积分课件走一遍</span></button>
     </div>
@@ -49,7 +50,7 @@ export function LearningGuide({ r, hasSelection, hasNote, onNotes, onClose, onMa
   return <aside className="learning-guide" aria-label="阅读引导"><div className="guide-steps" aria-label={`第 ${step + 1} 步，共 4 步`}>{steps.map((_, i) => <button key={i} aria-current={step === i ? "step" : undefined} onClick={() => setStep(i)}>{i + 1}</button>)}</div><div><strong>{steps[step][0]}</strong><p>{steps[step][1]}</p></div>{step === 3 && <button onClick={onNotes}>打开笔记</button>}<button className="manual-entry-link" onClick={onManual}>使用手册</button><button className="guide-skip" onClick={onClose}>{step === 3 ? "完成引导" : "跳过"}</button></aside>;
 }
 export function ConnectionSetup({ r, onGuide }: { r: Reader; onGuide: () => void }) {
-  const [setup, setSetup] = useState<{ node: { ready: boolean; version: string }; powerpoint: boolean; libreoffice: boolean }>();
+  const [setup, setSetup] = useState<{ node: { ready: boolean; version: string }; powerpoint: boolean; libreoffice: boolean; word: boolean; browser: boolean }>();
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   useEffect(() => { api("/setup").then(setSetup).catch(e => setError(e.message)); }, []);
   const refresh = async () => { setBusy(true); setError(""); try { await Promise.all([r.checkAuth(), api("/setup").then(setSetup)]); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } };
@@ -66,6 +67,8 @@ export function ConnectionSetup({ r, onGuide }: { r: Reader; onGuide: () => void
       <div><dt>图像模型</dt><dd>{r.models.length ? `${r.models.filter(m => m.capabilities?.vision === true || !m.capabilities && m.inputModalities?.includes("image")).length} 个已确认支持` : r.auth.authenticated ? r.modelError || "正在读取模型列表…" : "配置连接后检查"}</dd></div>
       <div><dt>PowerPoint</dt><dd>{setup ? setup.powerpoint ? "已检测到 · 优先转换" : "未检测到" : "检查中…"}</dd></div>
       <div><dt>LibreOffice</dt><dd>{setup ? setup.libreoffice ? "已检测到 · 兼容转换" : "未检测到" : "检查中…"}</dd></div>
+      <div><dt>Word</dt><dd>{setup ? setup.word ? "已检测到 · 文档转换" : "未检测到" : "检查中…"}</dd></div>
+      <div><dt>文本排版</dt><dd>{setup ? setup.browser ? "可用 · TXT / Markdown" : "请安装 Edge 或 Chrome" : "检查中…"}</dd></div>
     </dl>
     {setup && !setup.powerpoint && !setup.libreoffice && <p>PDF 可以直接阅读。要打开 PPT/PPTX，请安装 PowerPoint 或 LibreOffice，或先导出 PDF。</p>}
     {r.modelError && r.auth.authenticated && <p className="turn-error">{r.modelError}</p>}

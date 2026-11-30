@@ -3,12 +3,15 @@ import type { Store } from "./store.ts";
 import type { AISettings, Course, KnowledgeReadSession, KnowledgeRevision, KnowledgePage, ReadingSeed, Source } from "../shared/types.ts";
 
 export const READING_VERSION = "reading-v4";
+export const GUIDE_VERSION = "guide-v5";
 export function sameSources(a: string[], b: string[]) { return a.length === b.length && [...a].sort().join() === [...b].sort().join(); }
-export function readingHistory(store: Store, seed?: ReadingSeed): { prompt: string; answer: string; images: string[]; sources: Source[] }[] {
+export function readingHistory(store: Store, seed?: ReadingSeed, seen = new Set<string>()): { prompt: string; answer: string; images: string[]; sources: Source[] }[] {
   if (!seed) return [];
   const session = store.get<KnowledgeReadSession>("knowledgeSession", seed.sessionId);
-  if (!session) return [];
-  return [...readingHistory(store, session.parent), ...session.turns.slice(0, seed.through).filter(t => t.state === "completed").map(t => ({ prompt: t.prompt, answer: t.answer, images: t.images, sources: t.sources }))];
+  if (!session || seed.through > session.turns.length) throw Error("父上下文记录不完整，请恢复原记录后重试");
+  if (seen.has(session.id)) throw Error("父上下文链存在循环，无法恢复");
+  seen.add(session.id);
+  return [...readingHistory(store, session.parent, seen), ...session.turns.slice(0, seed.through).filter(t => t.state === "completed").map(t => ({ prompt: t.prompt + (t.evidence?.length ? `\n实际查阅的补充证据：${t.evidence.join("\n")}` : ""), answer: t.answer, images: t.images, sources: t.sources }))];
 }
 export function readingBackground(store: Store, seed?: ReadingSeed) {
   const history = readingHistory(store, seed);
@@ -44,6 +47,6 @@ export function createReadingSession(store: Store, courseId: string, documentIds
   return store.put<KnowledgeReadSession>("knowledgeSession", { id: randomUUID(), courseId, documentId, documentIds: [...documentIds], settings: structuredClone(settings), title, total, parent: parent && structuredClone(parent), turns: [], completedPages: [], createdAt: new Date().toISOString() });
 }
 export function checkpoint(session: KnowledgeReadSession, mode: "fork" | "context", completed = session.completedPages.length): ReadingSeed {
-  const last = session.turns.at(-1)!;
-  return { createdAt: new Date().toISOString(), sessionId: session.id, through: session.turns.length, title: session.title, documentIds: [...session.documentIds], completed, total: session.total, connectionId: session.settings.connectionId || "codex", model: session.settings.model || "", threadId: session.threadId, turnId: last.runtimeTurnId, mode, compressed: session.compressed };
+  const last = session.turns.at(-1);
+  return { level: session.level, createdAt: new Date().toISOString(), sessionId: session.id, through: session.turns.length, title: session.title, documentIds: [...session.documentIds], completed, total: session.total, connectionId: session.settings.connectionId || "codex", model: session.settings.model || "", threadId: session.threadId, turnId: last?.runtimeTurnId, mode, compressed: session.compressed };
 }

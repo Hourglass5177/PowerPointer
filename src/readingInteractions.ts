@@ -83,8 +83,6 @@ export type ReadingAction =
   | "jump"
   | "previous"
   | "next"
-  | "up"
-  | "down"
   | "top"
   | "bottom"
   | "first"
@@ -139,8 +137,8 @@ export function readingShortcut(
           ArrowRight: "next",
           PageUp: "previous",
           PageDown: "next",
-          ArrowUp: "up",
-          ArrowDown: "down",
+          ArrowUp: "previous",
+          ArrowDown: "next",
           Home: "top",
           End: "bottom",
         } as Record<string, ReadingAction>
@@ -162,18 +160,17 @@ export function readingShortcut(
       if (e.key === "?") action = "help";
     }
   }
-  if (!includeRepeats && e.repeat && action !== "up" && action !== "down")
-    return;
+  if (!includeRepeats && e.repeat) return;
   return action;
 }
 
 export const shortcutHelp = [
   ["Ctrl + 滚轮", "缩放课件（鼠标所在位置）"],
-  ["V / B", "选字 / 框选"],
+  ["V / B", "选字 / 选框"],
   ["Ctrl/Cmd + F", "搜索课件"],
   ["G", "输入页码"],
   ["← / → · Page Up / Down", "上一页 / 下一页"],
-  ["↑ / ↓", "页内滚动"],
+  ["↑ / ↓", "上一页 / 下一页"],
   ["Home / End", "当前页顶部 / 底部"],
   ["Ctrl/Cmd + Home / End", "第一页 / 最后一页"],
   ["+ / −", "放大 / 缩小"],

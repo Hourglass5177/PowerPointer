@@ -7,9 +7,13 @@ import type {
   CourseFile,
   DirectoryChange,
   Document,
+  KnowledgeRevision,
 } from "../shared/types.ts";
 import type { Store } from "./store.ts";
 import type { ImportManager } from "./imports.ts";
+import { supportedDocument, textFormat } from "../shared/formats.ts";
+import { collectTextAssets, documentInputHash } from "./text-documents.tsx";
+import { materialSnapshots, sameMaterialNotes } from "./material-context.ts";
 
 export function inside(root: string, file: string) {
   const relative = path.relative(root, file);
@@ -25,26 +29,26 @@ export async function scanDirectory(root: string): Promise<CourseFile[]> {
     files: CourseFile[] = [];
   if (!(await stat(canonical)).isDirectory()) throw Error("请选择一个目录");
   const walk = async (folder: string, depth: number) => {
-    if (depth > 24) throw Error("目录层级超过 24 层，请选择更具体的课程目录");
     for (const entry of await readdir(folder, { withFileTypes: true })) {
       if (entry.isSymbolicLink()) continue;
       const full = path.join(folder, entry.name),
         actual = await realpath(full);
       if (!inside(canonical, actual)) continue;
       if (entry.isDirectory()) await walk(actual, depth + 1);
-      else if (entry.isFile() && /\.(pdf|pptx?)$/i.test(entry.name)) {
+      else if (entry.isFile() && supportedDocument(entry.name)) {
         const info = await stat(actual);
         const hash = createHash("sha256");
         for await (const chunk of createReadStream(actual)) hash.update(chunk);
+        const format = path.extname(actual).slice(1).toLowerCase();
+        const bytes = textFormat(format) ? await readFile(actual) : undefined;
+        const inputHash = bytes ? documentInputHash(bytes, await collectTextAssets(bytes, format, { file: actual, root: canonical }), format) : hash.digest("hex");
         files.push({
           path: path.relative(canonical, full),
-          hash: hash.digest("hex"),
+          hash: inputHash,
           size: info.size,
           modifiedAt: info.mtimeMs,
           selected: false,
         });
-        if (files.length > 2000)
-          throw Error("目录超过 2000 份课件，请选择更具体的目录");
       }
     }
   };
@@ -113,6 +117,11 @@ export class CourseService {
     return c;
   }
   save(c: Course) {
+    if (c.documentOrder === "filename") {
+      const names = new Map(this.store.all<Document>("document").map(d => [d.id, d.name]));
+      c.documentIds = [...new Set(c.documentIds)].sort((a, b) => (names.get(a) || a).localeCompare(names.get(b) || b, "zh-CN", { numeric: true, sensitivity: "base" }));
+    }
+    c.selectedDocumentIds = c.documentIds.filter(id => c.selectedDocumentIds.includes(id));
     this.store.put("course", c);
     this.notify();
     return c;
@@ -127,6 +136,7 @@ export class CourseService {
       files: [],
       documentIds,
       selectedDocumentIds: documentIds,
+      documentOrder: "filename",
       changes: [],
       createdAt: now,
       updatedAt: now,
@@ -138,6 +148,7 @@ export class CourseService {
       name?: string;
       documentIds?: string[];
       selectedDocumentIds?: string[];
+      documentOrder?: Course["documentOrder"];
       groups?: Course["groups"];
       displayNames?: Course["displayNames"];
       readingPosition?: Course["readingPosition"];
@@ -159,11 +170,13 @@ export class CourseService {
     }
     if (patch.displayNames && Object.keys(patch.displayNames).some(x => !ids.includes(x))) throw Error("章节名称对应的资料不存在");
     if (patch.readingPosition && (!ids.includes(patch.readingPosition.documentId) || patch.readingPosition.page > this.store.document(patch.readingPosition.documentId)!.pages)) throw Error("课程阅读位置无效");
-    const changed =
-      JSON.stringify(selected) !== JSON.stringify(c.selectedDocumentIds);
+    const changed = selected.length !== c.selectedDocumentIds.length || selected.some(id => !c.selectedDocumentIds.includes(id));
+    const reordered = patch.documentIds && ids.length === c.documentIds.length && ids.every(id => c.documentIds.includes(id)) && ids.some((id, i) => id !== c.documentIds[i]);
+    const guide = c.knowledgeRevisionId ? this.store.get<KnowledgeRevision>("knowledge", c.knowledgeRevisionId) : undefined;
     return this.save({
       ...c,
       ...patch,
+      documentOrder: patch.documentOrder || (reordered ? "manual" : c.documentOrder),
       files: c.files.map((f) =>
         f.documentId && c.documentIds.includes(f.documentId) && !ids.includes(f.documentId)
           ? { ...f, selected: false }
@@ -174,7 +187,7 @@ export class CourseService {
       groups: (patch.groups || c.groups)?.map(g => ({ ...g, documentIds: g.documentIds.filter(x => ids.includes(x)) })),
       displayNames: Object.fromEntries(Object.entries(patch.displayNames || c.displayNames || {}).filter(([x]) => ids.includes(x))),
       readingPosition: patch.readingPosition ? { ...patch.readingPosition, updatedAt: new Date().toISOString() } : c.readingPosition && ids.includes(c.readingPosition.documentId) ? c.readingPosition : undefined,
-      knowledgeStale: c.knowledgeStale || changed,
+      knowledgeStale: guide?.kind === "guide" && guide.state === "completed" ? guide.documentIds.length !== new Set(selected).size || guide.documentIds.some(id => !selected.includes(id)) || !sameMaterialNotes(guide.guide?.materials, materialSnapshots(this.store, selected, c.id)) : c.knowledgeStale || changed,
       updatedAt: new Date().toISOString(),
     });
   }
@@ -291,11 +304,13 @@ export class CourseService {
           const full = await realpath(path.join(c.root, file.path));
           if (!inside(c.root, full)) throw Error("文件已移出绑定目录");
           const bytes = await readFile(full);
-          if (createHash("sha256").update(bytes).digest("hex") !== file.hash)
+          const format = path.extname(full).slice(1).toLowerCase();
+          if (documentInputHash(bytes, textFormat(format) ? await collectTextAssets(bytes, format, { file: full, root: c.root }) : undefined, format) !== file.hash)
             throw Error("文件正在修改，请稍后刷新并重试");
           const job = await this.imports.create(
             bytes,
             path.basename(file.path),
+            { file: full, root: c.root },
           );
           Object.assign(next, {
             importJobId: job.id,

@@ -1,5 +1,9 @@
+import { explanationQuestion, explanationSettingsKey, readExplanationSettings } from "../shared/explanation.ts";
+import { ReadingClosures, type ClosingWindow } from "./readingClose.ts";
+import { ReadingEdits } from "./readingEdits.ts";
 import { useEffect, useRef, useState } from "react";
-import { api, bootstrap } from "./api.ts";
+import { api } from "./api.ts";
+import { subscribeLive } from "./liveEvents.ts";
 import type { Reader } from "./useReader.ts";
 import {
   type AISettings,
@@ -10,7 +14,7 @@ import {
   type Turn,
   type KnowledgeChapter,
 } from "../shared/types.ts";
-import { currentModel, selectedModel } from "../shared/ai.ts";
+import { currentModel, selectedModel, defaultEffort } from "../shared/ai.ts";
 import type { PointerRequest } from "./selection.ts";
 export function useReadingWindows(r: Reader) {
   const [sessions, setSessions] = useState<ReadingSession[]>([]),
@@ -35,9 +39,27 @@ export function useReadingWindows(r: Reader) {
       chapters: Pick<KnowledgeChapter, "documentId" | "state" | "completed" | "failed" | "total">[];
     }[]
   >([]);
+  const edits = useRef(new ReadingEdits());
+  const draftIntent = useRef(new Map<string,string>());
+  const [openingIds, setOpeningIds] = useState<Set<string>>(new Set());
   const queues = useRef(new Map<string, Promise<unknown>>()),
     closed = useRef(new Set<string>()),
-    reviewing = useRef(new Set<string>());
+    initialRequests = useRef(new Map<string, {question:string; settings:AISettings}>());
+  const [closeFailures, setCloseFailures] = useState<ClosingWindow[]>([]);
+  const closer = useRef<ReadingClosures | null>(null);
+  if (!closer.current) closer.current = new ReadingClosures(closed.current,
+    (id, branch) => api(`/reading/${id}${branch ? "?branch=true" : ""}`, {method: "DELETE"}),
+    () => {
+      setSessions(ss => ss.filter(s => !closed.current.has(s.id)));
+      setTurns(ts => ts.filter(t => !closed.current.has(t.readingSessionId!)));
+      setFocused(id => closed.current.has(id) ? "" : id);
+      setCloseFailures([...closer.current!.jobs.values()].filter(job => job.error));
+      for (const target of closed.current) {
+        queues.current.delete(target); initialRequests.current.delete(target); edits.current.forget(target); draftIntent.current.delete(target);
+        try { sessionStorage.removeItem(`pointer-send-${target}`); localStorage.removeItem(`pointer-window-draft-${target}`); } catch {}
+      }
+    }, sessionStorage);
+  useEffect(() => { if (r.ready) closer.current!.resume(); }, [r.ready]);
   const readState = (value: {
     sessions: ReadingSession[];
     turns: Turn[];
@@ -46,9 +68,9 @@ export function useReadingWindows(r: Reader) {
     knowledge?: typeof knowledgeProgress;
     notesVersion?: number;
   }) => {
-    setSessions(value.sessions.filter((s) => !closed.current.has(s.id)));
+    setSessions(value.sessions.filter(s => !closed.current.has(s.id)).map(s => edits.current.merge(s)));
     setTurns(
-      value.turns.filter((t) => !closed.current.has(t.readingSessionId!)),
+      closed.current.size ? value.turns.filter((t) => !closed.current.has(t.readingSessionId!)) : value.turns,
     );
     if (value.courses) r.setCourses(value.courses);
     if (value.cleanup) setCleanup(value.cleanup);
@@ -57,37 +79,11 @@ export function useReadingWindows(r: Reader) {
   };
   useEffect(() => {
     if (!r.ready) return;
-    let stream: EventSource | undefined,
-      disposed = false,
-      timer: ReturnType<typeof setTimeout>;
-    const retry = () => {
-      if (disposed) return;
-      setConnected(false);
-      stream?.close();
-      timer = setTimeout(
-        () =>
-          void bootstrap()
-            .then(() => {
-              if (!disposed) connect();
-            })
-            .catch(retry),
-        2000,
-      );
-    };
-    const connect = () => {
-      stream = new EventSource("/api/reading/events");
-      stream.onopen = () => setConnected(true);
-      stream.onmessage = (e) => {
-        if (!disposed) readState(JSON.parse(e.data));
-      };
-      stream.onerror = retry;
-    };
-    connect();
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-      stream?.close();
-    };
+    return subscribeLive("/api/reading/events", {
+      open: () => setConnected(true),
+      message: readState,
+      error: () => setConnected(false),
+    });
   }, [r.ready]);
   const defaultConnection = r.ai.config?.preferences.defaultConnectionId;
   const chosen = currentModel(r.models, r.chatDraft, r.conversation, defaultConnection);
@@ -100,29 +96,47 @@ export function useReadingWindows(r: Reader) {
     agentTools: r.chatDraft.agentTools ?? true,
     webSearch: r.chatDraft.webSearch ?? false,
   };
+  const [savedExplanation, setSavedExplanation] = useState<AISettings | undefined>(() => readExplanationSettings(localStorage));
+  const [openingErrors, setOpeningErrors] = useState<Record<string, string>>({});
+  const explanationSettings: AISettings = savedExplanation || {...settings, reasoningEffort: settings.reasoningEffort || defaultEffort(chosen)};
+  const rememberExplanation = (value: AISettings) => {
+    setSavedExplanation(value);
+    try { localStorage.setItem(explanationSettingsKey, JSON.stringify(value)); } catch {}
+  };
+  useEffect(() => {
+    const update = (e: StorageEvent) => { if (e.key === explanationSettingsKey) setSavedExplanation(readExplanationSettings(localStorage)); };
+    window.addEventListener("storage", update); return () => window.removeEventListener("storage", update);
+  }, []);
   const patch = (
     id: string,
     changes: Partial<Pick<ReadingSession, "draft" | "layout" | "settings">>,
   ) => {
     if (closed.current.has(id)) return Promise.resolve();
+    const pending = edits.current.begin(id, changes);
+    if (changes.settings) rememberExplanation(changes.settings);
     setSessions((ss) =>
-      ss.map((s) => (s.id === id ? { ...s, ...changes } : s)),
+      ss.map((s) => (s.id === id ? { ...s, ...changes, draft: s.draft } : s)),
     );
     const next = (queues.current.get(id) || Promise.resolve())
       .catch(() => {})
       .then(async () => {
-        if (!closed.current.has(id))
-          return api(`/reading/${id}`, {
+        if (!closed.current.has(id)) {
+          const saved = await api<ReadingSession>(`/reading/${id}`, {
             method: "PATCH",
             body: JSON.stringify(changes),
           });
+          if (!closed.current.has(id)) edits.current.acknowledge(pending, saved.revision);
+          return saved;
+        }
       });
     queues.current.set(id, next);
     return next;
   };
   const ask = async (id: string, question: string, requestId: string) => {
     if (!r.requireAI()) throw Error("连接 ChatGPT 后可继续发送，草稿已保留。");
+    if (closed.current.has(id)) throw Error("解释窗已关闭");
     await queues.current.get(id);
+    if (closed.current.has(id)) throw Error("解释窗已关闭");
     const t = await api<Turn>(`/reading/${id}/turns`, {
       method: "POST",
       body: JSON.stringify({ question, requestId }),
@@ -131,17 +145,14 @@ export function useReadingWindows(r: Reader) {
       setTurns((ts) => (ts.some((x) => x.id === t.id) ? ts : [...ts, t]));
     return t;
   };
-  const parentOf = (request: PointerRequest) =>
-    request.parentId ? sessions.find((s) => s.id === request.parentId) : undefined;
-  const modelFor = (request: PointerRequest) => {
-    const parent = parentOf(request);
-    const model = parent ? selectedModel(r.models, parent.settings, defaultConnection) : chosen;
-    return model?.displayName || parent?.settings.model || "默认模型";
-  };
-  // With send false the window waits on its open settings, so nothing is spent before a model is picked.
-  const open = async (request: PointerRequest, send = true) => {
+  const open = async (request: PointerRequest, options: { settings: AISettings; prompt?: string; requestId: string; onCreated?: () => void }) => {
     if (!r.requireAI()) return;
-    const id = crypto.randomUUID(),
+    const selected = selectedModel(r.models, options.settings, defaultConnection);
+    if (!selected) throw Error("记忆的模型当前不可用，请先选择模型。");
+    const frozenSettings = initialRequests.current.get(options.requestId)?.settings || {...options.settings, connectionId: selected.connectionId || "codex", model: selected.model,
+      reasoningEffort: options.settings.reasoningEffort || defaultEffort(selected), assistantId:options.settings.assistantId || "explain", textOnly: options.settings.textOnly ?? false, webSearch: options.settings.webSearch ?? false, agentTools: options.settings.agentTools ?? true};
+    rememberExplanation(frozenSettings);
+    const id = options.requestId,
       width = Math.min(400, window.innerWidth - 24),
       height = Math.min(440, window.innerHeight - 120);
     const x =
@@ -152,13 +163,12 @@ export function useReadingWindows(r: Reader) {
       100,
       Math.min(window.innerHeight - height - 16, request.position.y),
     );
-    const parent = parentOf(request);
-    const question = request.selection.text
-      ? `请解释“${request.selection.text.slice(0, 5000)}”。`
-      : "请解释这个框选区域。";
-    // Set first: the event stream can render the window before this request returns.
-    if (!send) reviewing.current.add(id);
-    const session = await api<ReadingSession>("/reading", {
+    const question = initialRequests.current.get(id)?.question || explanationQuestion(request.selection, options.prompt);
+    initialRequests.current.set(id, {question, settings:frozenSettings});
+    draftIntent.current.set(id, question);
+    setOpeningIds(ids => new Set(ids).add(id));
+    let session: ReadingSession;
+    try { session = await api<ReadingSession>("/reading", {
       method: "POST",
       body: JSON.stringify({
         id,
@@ -166,7 +176,7 @@ export function useReadingWindows(r: Reader) {
         conversationId: r.conversationId || undefined,
         courseId: r.courseId || undefined,
         selection: request.selection,
-        settings: parent?.settings || settings,
+        settings: frozenSettings,
         layout: {
           x: Math.min(1, x / Math.max(1, window.innerWidth - width)),
           y: Math.min(1, y / Math.max(1, window.innerHeight - height)),
@@ -176,28 +186,32 @@ export function useReadingWindows(r: Reader) {
         },
       }),
     });
-    const opened = send ? session : { ...session, draft: question };
-    setSessions((ss) => (ss.some((s) => s.id === id) ? ss.map((s) => (s.id === id ? opened : s)) : [...ss, opened]));
+    } catch (error) { setOpeningIds(ids => { const next=new Set(ids);next.delete(id);return next; }); throw error; }
+    if (closed.current.has(id)) { setOpeningIds(ids => {const next=new Set(ids);next.delete(id);return next;}); return; }
+    const opened = edits.current.merge({...session, draft: question});
+    setSessions(ss => ss.some(s => s.id === id) ? ss.map(s => s.id === id ? opened : s) : [...ss, opened]);
     setFocused(id);
-    if (send) await ask(id, question, id);
-    else await patch(id, { draft: question });
+    options.onCreated?.();
+    const sendKey = `pointer-send-${id}`;
+    try {
+      localStorage.setItem(`pointer-window-draft-${id}`, question);
+      sessionStorage.setItem(sendKey, JSON.stringify({question, id}));
+      await patch(id, {draft: question});
+      await ask(id, question, id);
+      sessionStorage.removeItem(sendKey);
+      if (draftIntent.current.get(id) === question) {
+        await patch(id, {draft: ""});
+        if (localStorage.getItem(`pointer-window-draft-${id}`) === question) localStorage.removeItem(`pointer-window-draft-${id}`);
+      }
+    } catch (error: any) {
+      if (!closed.current.has(id)) setOpeningErrors(old => ({...old, [id]: error.message}));
+      if (error.status) sessionStorage.removeItem(sendKey);
+    } finally { setOpeningIds(ids => { const next=new Set(ids);next.delete(id);return next; }); }
     return session;
   };
-  const close = async (id: string, branch = false) => {
-    const result = await api<{ closed: string[] }>(
-      `/reading/${id}${branch ? "?branch=true" : ""}`,
-      { method: "DELETE" },
-    );
-    for (const target of result.closed) {
-      closed.current.add(target);
-      queues.current.delete(target);
-      sessionStorage.removeItem(`pointer-send-${target}`);
-    }
-    setSessions((ss) => ss.filter((s) => !result.closed.includes(s.id)));
-    setTurns((ts) =>
-      ts.filter((t) => !result.closed.includes(t.readingSessionId!)),
-    );
-  };
+  const close = (id: string, branch = false) => closer.current!.close(id, branch, sessions);
+  const retryClose = (id: string) => closer.current!.retry(id);
+  const isClosed = (id: string) => closed.current.has(id);
   const promote = async (id: string) => {
     const c = await api<Conversation>(`/reading/${id}/promote`, {
       method: "POST",
@@ -228,12 +242,19 @@ export function useReadingWindows(r: Reader) {
     knowledgeProgress,
     notesVersion,
     settings,
-    reviewing,
+    explanationSettings,
+    rememberExplanation,
+    openingErrors,
+    openingIds,
+    noteDraft: (id: string, value: string) => draftIntent.current.set(id,value),
+    clearOpeningError: (id: string) => setOpeningErrors(old => { const next={...old};delete next[id];return next; }),
     patch,
     ask,
-    modelFor,
     open,
     close,
+    retryClose,
+    closeFailures,
+    isClosed,
     promote,
   };
 }

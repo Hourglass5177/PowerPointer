@@ -33,6 +33,19 @@ export class Lifecycle {
   own(threadId: string, ownerId: string) {
     this.store.put("ownedThread", { id: threadId, ownerId });
   }
+  removeEmptyConversations() {
+    const empty = this.store.all<Conversation>("conversation").filter(c => !this.store.turnsOf(c.id).length);
+    this.store.transaction(() => {
+      for (const c of empty) {
+        this.store.remove("conversation", c.id);
+        // Unsent selections remain usable as local drafts, without a history entry.
+        for (const selection of this.store.all<{ id: string; conversationId?: string }>("selection"))
+          if (selection.conversationId === c.id)
+            this.store.put("selection", { ...selection, conversationId: undefined, courseId: c.courseId });
+      }
+    });
+    return empty.length;
+  }
   impactDocument(id: string) {
     const d = this.store.document(id);
     if (!d) throw Error("课件不存在");
@@ -180,7 +193,8 @@ export class Lifecycle {
     // Only content-addressed copies under this application's data folders are removed.
     for (const [folder, name] of [
       ["pdfs", `${id}.pdf`],
-      ...["pdf", "ppt", "pptx"].map((ext) => ["originals", `${id}.${ext}`]),
+      ...documentFormats.map((ext) => ["originals", `${id}.${ext}`]),
+      ["document-assets", `${id}.json`],
     ]) {
       const file = path.join(this.store.dir, folder, name);
       if (existsSync(file))
@@ -220,17 +234,30 @@ export class Lifecycle {
     const retain = (value: unknown): void => {
       if (!value || typeof value !== "object") return;
       for (const [key, child] of Object.entries(value)) {
-        if (["sessionId", "courseSessionId"].includes(key) && typeof child === "string" && !retainedSessions.has(child)) {
+        if (key === "workerSessionIds" && Array.isArray(child)) for (const id of child) if (typeof id === "string" && !retainedSessions.has(id)) { retainedSessions.add(id); retain(this.store.get("knowledgeSession", id)); }
+        if (["sessionId", "courseSessionId", "reviewSessionId"].includes(key) && typeof child === "string" && !retainedSessions.has(child)) {
           retainedSessions.add(child);
           retain(this.store.get<KnowledgeReadSession>("knowledgeSession", child));
         } else if (child && typeof child === "object") retain(child);
       }
     };
-    for (const kind of ["knowledge", "conversation", "context", "reading"]) retain(this.store.all(kind));
+    for (const head of this.store.all<{ id: string; courseId: string; documentId?: string }>("learningContextHead"))
+      if ((head.courseId && !this.store.get("course", head.courseId)) || (head.documentId && !this.store.document(head.documentId))) this.store.remove("learningContextHead", head.id);
+    for (const kind of ["knowledge", "conversation", "context", "reading", "learningContextHead"]) retain(this.store.all(kind));
     for (const s of this.store.all<KnowledgeReadSession>("knowledgeSession")) if (!retainedSessions.has(s.id)) {
       this.store.remove("knowledgeSession", s.id);
       this.store.remove("knowledgeBatchPlan", s.id);
+      this.store.remove("knowledgeGuidePlan", s.id);
+      this.store.remove("targetEvidencePlan", s.id);
       for (const split of this.store.all<{ id: string }>("knowledgeBatchSplit")) if (split.id.startsWith(s.id + ":")) this.store.remove("knowledgeBatchSplit", split.id);
+    }
+    for (const item of this.store.all<{ id: string; sessionId: string }>("guideEvidenceCache")) if (!this.store.get("knowledgeSession", item.sessionId)) this.store.remove("guideEvidenceCache", item.id);
+    for (const item of this.store.all<{ id: string; documentId: string; courseId?: string }>("materialContext")) if (!this.store.document(item.documentId) || item.courseId && !this.store.get("course", item.courseId)) this.store.remove("materialContext", item.id);
+    for (const item of this.store.all<{ id: string }>("materialIndex")) if (!this.store.document(item.id)) this.store.remove("materialIndex", item.id);
+    const cachedPages = path.join(this.store.dir, "page-images");
+    if (existsSync(cachedPages)) for (const name of readdirSync(cachedPages)) {
+      const match = /^([a-f0-9]{64})-\d+\.png$/.exec(name);
+      if (match && !this.store.document(match[1])) { try { unlinkSync(path.join(cachedPages, name)); } catch {} }
     }
     const images = new Set<string>();
     const activePrefixes = turns
@@ -295,8 +322,8 @@ export class Lifecycle {
     }>("fileCleanup")) {
       try {
         if (
-          !["pdfs", "originals"].includes(r.folder) ||
-          !/^[a-f0-9]{64}\.(pdf|ppt|pptx)$/.test(r.name)
+          !["pdfs", "originals", "document-assets"].includes(r.folder) ||
+          !new RegExp(`^[a-f0-9]{64}\\.(${r.folder === "document-assets" ? "json" : documentFormats.join("|")})$`).test(r.name)
         )
           throw Error("清理路径无效");
         const file = path.join(this.store.dir, r.folder, r.name);
@@ -328,3 +355,4 @@ export class Lifecycle {
     return this.pendingCleanup();
   }
 }
+import { documentFormats } from "../shared/formats.ts";

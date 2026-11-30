@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 export function Icon({ name, size = 18 }: { name: string; size?: number }) {
   const paths: Record<string, string> = {
+    sidebar: "M4 4h16v16H4z M9 4v16",
     history: "M3 4v5h5 M3 9a9 9 0 1 1 0 7 M12 7v5l3 2",
     expand: "M8 3H3v5 M16 3h5v5 M3 16v5h5 M21 16v5h-5 M3 3l6 6 M21 21l-6-6",
     collapse: "M3 8h5V3 M21 16h-5v5 M8 8 2 2 M16 16l6 6",
@@ -11,6 +12,8 @@ export function Icon({ name, size = 18 }: { name: string; size?: number }) {
     branch:
       "M6 6v12 M6 12h7a5 5 0 0 0 5-5 M3 3h6v6H3z M3 17h6v5H3z M15 2h6v6h-6z",
     down: "m6 9 6 6 6-6",
+    up: "m6 15 6-6 6 6",
+    grip: "M8 5h1 M15 5h1 M8 12h1 M15 12h1 M8 19h1 M15 19h1",
     pin: "m8 3 8 0-1 6 4 4H5l4-4z M12 13v8",
     archive: "M3 3h18v4H3z M5 7v14h14V7 M9 11h6",
     restore: "M4 5v5h5 M4 10a8 8 0 1 1 1 7 M12 8v5h4",

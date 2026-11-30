@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useMemo } from "react";
 import { api, bootstrap } from "./api.ts";
+import { subscribeLive } from "./liveEvents.ts";
 import { useChatDraft } from "./useChatDraft.ts";
 import { useAIConfig } from "./useAIConfig.ts";
 import { sourceMap } from "../shared/chat.ts";
+import { chapterName } from "../shared/learning.ts";
 import { readingDocumentId } from "./courseSelection.ts";
 import { workspaceLabels, type WorkspaceView } from "./workspace.ts";
+import type { ConnectionStatus, CodexDiagnostics } from "../shared/ai.ts";
 import {
   activeStates,
   type Document,
@@ -42,6 +45,7 @@ export function useReader() {
     ),
     [conversations, setConversations] = useState<Conversation[]>([]),
     [conversationId, setConversationId] = useState(""),
+    [conversationsLoading, setConversationsLoading] = useState(true),
     [turns, setTurns] = useState<Turn[]>([]);
   const [courses, setCourses] = useState<Course[]>([]),
     [courseId, setCourseIdState] = useState(
@@ -59,9 +63,6 @@ export function useReader() {
   const conversationListUrl = courseId
     ? `/conversations?courseId=${courseId}`
     : `/documents/${docId}/conversations`;
-  const conversationCreateUrl = courseId
-    ? `/courses/${courseId}/conversations`
-    : `/documents/${docId}/conversations`;
   const [auth, setAuth] = useState<any>({}),
     [error, setError] = useState(""),
     [importing, setImporting] = useState(false),
@@ -71,9 +72,9 @@ export function useReader() {
     [results, setResults] = useState<{ page: number; text: string }[]>([]),
     [searchOpen, setSearchOpen] = useState(false),
     [rail, setRail] = useState(true);
-  const [pointerMode, setPointerMode] = useState<"read" | "box">("read");
-  const boxMode = pointerMode !== "read",
-    setBoxMode = (v: boolean) => setPointerMode(v ? "box" : "read");
+  const [pointerMode, setPointerMode] = useState<"none" | "read" | "box">("none");
+  const boxMode = pointerMode === "box",
+    setBoxMode = (v: boolean) => setPointerMode(v ? "box" : "none");
   const [sourceHighlight, setSourceHighlight] = useState<{
     documentId: string;
     page: number;
@@ -95,6 +96,7 @@ export function useReader() {
       setModels(await api<AIModel[]>("/models"));
       setModelError("");
     } catch (e: any) {
+      setModels([]);
       setModelError(e.message);
     }
   };
@@ -108,11 +110,27 @@ export function useReader() {
     active = turns.find((t) => activeStates.includes(t.state)),
     last = turns.at(-1),
     conversation = conversations.find((c) => c.id === conversationId);
+  const documentTitle = doc ? `${chapterName(course, doc)} - PowerPointer` : "PowerPointer";
+  useEffect(() => {
+    document.title = documentTitle;
+  }, [documentTitle]);
   const canChat = !!doc && (!courseId || !!course?.documentIds.length);
   const currentDoc = useRef(docId);
   const currentConversation = useRef(conversationId);
+  const draftId = `new:${contextKey}:${docId}`;
   currentDoc.current = docId;
-  currentConversation.current = conversationId;
+  currentConversation.current = conversationId || draftId;
+  const [conversationRequest, setConversationRequest] = useState<{ documentId: string }>();
+  const fulfilledConversationRequest = useRef<typeof conversationRequest>(undefined);
+  const openDocument = (documentId: string) => {
+    if (documentId === currentDoc.current) return;
+    chat.rememberSettings();
+    setDocId(documentId);
+    setConversationsLoading(true);
+    setConversationId("");
+    setTurns([]);
+    setConversationRequest({ documentId });
+  };
   const refreshConversations = async () => {
     const list = await api<Conversation[]>(conversationListUrl);
     if (currentContext.current === contextKey) setConversations(list);
@@ -127,7 +145,6 @@ export function useReader() {
     active,
     async (turn, submittedConversation) => {
       if (currentContext.current !== contextKey) return;
-      await refreshConversations();
       if (currentConversation.current === submittedConversation) {
         if (turn.conversationId !== submittedConversation)
           setConversationId(turn.conversationId);
@@ -137,10 +154,12 @@ export function useReader() {
           );
         setPreview(false);
       }
+      await refreshConversations();
     },
     setError,
     courseId,
-    { connectionId: conversation?.connectionId || ai.config?.preferences.defaultConnectionId, model: conversation?.model },
+    { connectionId: conversation?.connectionId || ai.config?.preferences.defaultConnectionId, model: conversation?.model, reasoningEffort: last?.reasoningEffort || last?.snapshot.reasoningEffort, answerLength: last?.snapshot.answerLength },
+    draftId,
   );
   const patchConversation = async (
     id: string,
@@ -158,7 +177,7 @@ export function useReader() {
   };
   const refreshDocs = async () => setDocuments(await api("/documents"));
   const coursesVersion = useRef(0);
-  const receiveCourses = (value: Course[]) => {
+  const receiveCourses = (value: Course[] | ((current: Course[]) => Course[])) => {
     coursesVersion.current++;
     setCourses(value);
   };
@@ -171,6 +190,21 @@ export function useReader() {
     const status = await api("/auth");
     setAuth(status);
     if (status.authenticated) { setLoginUrl(""); await loadModels(); }
+  };
+  const checkAIConnection = async (rediscover = false, signal?: AbortSignal) => {
+    try {
+      const status = await api<ConnectionStatus>("/ai/connections/codex/check", { method: "POST", signal, body: JSON.stringify({ rediscover }) });
+      setAuth(status);
+      if (status.authenticated) setLoginUrl("");
+      await ai.refresh();
+      await loadModels();
+      return status;
+    } catch (e) {
+      const error = e as Error & { diagnostics?: CodexDiagnostics };
+      setAuth({ authenticated: false, error: error.message, ...error.diagnostics });
+      await ai.refresh(); await loadModels();
+      throw e;
+    }
   };
   const requireAI = () => {
     if (auth.authenticated || ai.config?.connections.some(c => c.enabled && c.protocol !== "codex" && c.models.length)) return true;
@@ -233,12 +267,16 @@ export function useReader() {
   useEffect(() => {
     if (!ready) return;
     if (!canChat) {
+      setConversationsLoading(false);
       setConversationId("");
       setTurns([]);
       setConversations([]);
       return;
     }
     let cancelled = false;
+    setConversationsLoading(true);
+    const startNew = conversationRequest?.documentId === docId &&
+      conversationRequest !== fulfilledConversationRequest.current;
     localStorage.setItem("lecture-last-doc", docId);
     setConversationId("");
     setTurns([]);
@@ -248,33 +286,22 @@ export function useReader() {
     setSearched(false);
     setPreview(false);
     void api<Conversation[]>(conversationListUrl)
-      .then(async (list) => {
-        if (!list.some((c) => !c.archived))
-          list = [
-            ...list,
-            await api(conversationCreateUrl, {
-              method: "POST",
-              body: JSON.stringify({
-                documentId:
-                  course && !course.documentIds.includes(docId)
-                    ? course.documentIds[0]
-                    : docId,
-              }),
-            }),
-          ];
+      .then((list) => {
         if (cancelled) return;
+        if (startNew) fulfilledConversationRequest.current = conversationRequest;
         setConversations(list);
         const saved = localStorage.getItem(`lecture-conv-${contextKey}`);
-        setConversationId(
-          list.find((c) => c.id === saved && !c.archived)?.id ||
-            list.find((c) => !c.archived)!.id,
-        );
+        const selected = startNew || saved === "" ? "" :
+          list.find((c) => c.id === saved && !c.archived)?.id || list.find((c) => !c.archived)?.id || "";
+        setConversationId(selected);
+        localStorage.setItem(`lecture-conv-${contextKey}`, selected);
       })
-      .catch((e) => !cancelled && setError(e.message));
+      .catch((e) => !cancelled && setError(e.message))
+      .finally(() => { if (!cancelled) setConversationsLoading(false); });
     return () => {
       cancelled = true;
     };
-  }, [contextKey, ready, canChat]);
+  }, [contextKey, ready, canChat, conversationRequest]);
   useEffect(() => {
     if (!ready || !doc) return;
     localStorage.setItem("lecture-last-doc", doc.id);
@@ -298,43 +325,22 @@ export function useReader() {
     setPreview(false);
   }, [docId, ready]);
   useEffect(() => {
+    setConnectionLost(false);
     if (!conversationId) return;
     localStorage.setItem(`lecture-conv-${contextKey}`, conversationId);
     setTurns([]);
-    let stream: EventSource,
-      closed = false,
-      timer: ReturnType<typeof setTimeout>;
-    const retry = () => {
-      if (closed) return;
-      setConnectionLost(true);
-      stream?.close();
-      timer = setTimeout(() => {
-        void bootstrap()
-          .then(() => {
-            if (!closed) connect();
-          })
-          .catch(retry);
-      }, 2000);
-    };
-    const connect = () => {
-      stream = new EventSource(`/api/conversations/${conversationId}/events`);
-      stream.onopen = () => setConnectionLost(false);
-      stream.onmessage = (e) => {
+    return subscribeLive(`/api/conversations/${conversationId}/events`, {
+      open: () => setConnectionLost(false),
+      message: data => {
         if (
           currentContext.current === contextKey &&
           currentConversation.current === conversationId
         )
-          setTurns(JSON.parse(e.data));
-      };
-      stream.onerror = retry;
-    };
-    connect();
-    return () => {
-      closed = true;
-      clearTimeout(timer);
-      stream?.close();
-    };
-  }, [conversationId]);
+          setTurns(data);
+      },
+      error: () => setConnectionLost(true),
+    });
+  }, [conversationId, contextKey]);
   const change = (patch: Partial<Document>) => {
     if (!doc) return;
     const updated = { ...doc, ...patch };
@@ -411,7 +417,7 @@ export function useReader() {
             (!destination && currentContext.current === contextKey && !courseId) ||
             currentContext.current === "course-" + destination
           )
-            setDocId(j.documentId);
+            openDocument(j.documentId);
           importCourses.current.delete(j.id);
           localStorage.removeItem("pointer-import-course-" + j.id);
         }
@@ -489,15 +495,14 @@ export function useReader() {
   };
   const newConversation = async (documentId = doc?.id) => {
     if (!doc) return;
-    const c = await api<Conversation>(conversationCreateUrl, {
-      method: "POST",
-      body: JSON.stringify({ documentId }),
-    });
-    if (currentContext.current !== contextKey) return;
-    setConversations((cs) => [...cs, c]);
-    setConversationId(c.id);
+    if (documentId !== docId) { openDocument(documentId!); return; }
+    chat.rememberSettings();
+    setConversationId("");
+    setTurns([]);
+    setPreview(false);
+    localStorage.setItem(`lecture-conv-${contextKey}`, "");
   };
-  const sources = sourceMap(turns);
+  const sources = useMemo(() => sourceMap(turns), [turns]);
   const navigateSource = (page: number, documentId = docId, rect?: Rect, rects?: Rect[]) => {
     const target = documents.find((d) => d.id === documentId);
     if (!target) {
@@ -522,11 +527,9 @@ export function useReader() {
     }).catch((e) => setError(e.message));
   };
   const addReference = async (selection: SelectionRef) => {
-    if ((chat.chatDraft.selections || []).length >= 6)
-      throw Error("每次最多引用六个选区，请先发送或移除部分引用");
     const saved = await api<SelectionRef>("/selections", {
       method: "POST",
-      body: JSON.stringify({ selection, conversationId }),
+      body: JSON.stringify({ selection, conversationId: conversationId || undefined, courseId: courseId || undefined }),
     });
     chat.patchDraft((d) => ({
       selections: [...(d.selections || []), saved],
@@ -591,7 +594,9 @@ export function useReader() {
     void f().catch((e) => setError(e.message));
   return {
     ...chat,
-    send: async () => { if (requireAI()) await chat.send(); },
+    send: async () => { if (canChat && !conversationsLoading && requireAI()) await chat.send(); },
+    canChat: canChat && !conversationsLoading,
+    conversationsLoading,
     requireAI,
     workspaceView,
     setWorkspaceView,
@@ -631,6 +636,7 @@ export function useReader() {
     last,
     auth,
     checkAuth,
+    checkAIConnection,
     loginUrl,
     setLoginUrl,
     connectionLost,
@@ -663,6 +669,7 @@ export function useReader() {
     runSearch,
     guard,
     newConversation,
+    openDocument,
   };
 }
 export type Reader = ReturnType<typeof useReader>;

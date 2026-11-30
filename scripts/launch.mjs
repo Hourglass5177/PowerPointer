@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -46,6 +47,15 @@ function open() {
     { windowsHide: true },
   );
 }
+let policy = {};
+try {
+  const file = path.join(process.env.LECTURE_DATA_DIR || path.join(root, "data"), "library.sqlite");
+  if (existsSync(file)) { const db = new DatabaseSync(file, { readOnly: true }); try { policy = JSON.parse(db.prepare("SELECT body FROM records WHERE kind='applicationPolicy' AND id='runtime'").get()?.body || "{}"); } finally { db.close(); } }
+} catch {}
+const controller = new AbortController();
+process.on("SIGINT", () => controller.abort(Error("启动已取消")));
+process.on("SIGTERM", () => controller.abort(Error("启动已取消")));
+const waitSignal = timeout => timeout ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]) : controller.signal;
 try {
   console.log("[检查] Node.js " + process.versions.node);
   const cachePath = path.join(root, "node_modules", ".cache", "power-pointer-launch.json");
@@ -54,7 +64,7 @@ try {
   const before = buildFingerprint(root);
   try {
     const r = await fetch(url + "/api/health", {
-      signal: AbortSignal.timeout(1200),
+      signal: waitSignal(policy.connectionTimeoutMs),
     });
     const running = await r.json().catch(() => null);
     if (running?.app === "lecture-copilot") {
@@ -67,6 +77,7 @@ try {
   } catch (e) {
     if (e.message === "端口被其他服务占用" || e.message.includes("正在运行其他版本")) throw e;
   }
+  controller.signal.throwIfAborted();
   const dependency = dependencyFingerprint(root);
   if (!existsSync("node_modules/tsx") || cached.dependency !== dependency) {
     console.log("[准备] 安装或更新项目依赖…");
@@ -92,22 +103,25 @@ try {
     process.exit(1);
   });
   server.on("exit", (code) => process.exit(code || 0));
-  for (let i = 0; i < 80; i++) {
+  const startupSignal = waitSignal(policy.startupTimeoutMs);
+  const cancel = () => server.kill();
+  controller.signal.addEventListener("abort", cancel, { once: true });
+  startupSignal.addEventListener("abort", cancel, { once: true });
+  for (;;) {
+    startupSignal.throwIfAborted();
     try {
       const r = await fetch(url + "/api/health", {
-        signal: AbortSignal.timeout(500),
+        signal: startupSignal,
       });
       if (r.ok) {
         console.log(`[就绪] ${url}\n关闭此窗口可结束本应用。`);
+        startupSignal.removeEventListener("abort", cancel);
         open();
         break;
       }
     } catch {}
     await new Promise((r) => setTimeout(r, 250));
-    if (i === 79) {
-      server.kill();
-      throw Error("服务启动超时");
-    }
+    startupSignal.throwIfAborted();
   }
   process.on("SIGINT", () => server.kill());
   process.on("SIGTERM", () => server.kill());

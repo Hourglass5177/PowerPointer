@@ -115,7 +115,7 @@ export default function ManualPage({ route, onClose }: { route: ManualRoute; onC
     <a className="manual-skip" href="#manual-main" onClick={event => { event.preventDefault(); content.current?.focus(); }}>跳到正文</a>
     <header className="manual-header">
       <div className="manual-header-brand"><button className="manual-return" onClick={onClose}><Icon name="left" size={17} /><span>返回工作区</span></button><span className="manual-brand">Power Pointer <span>/ 使用手册</span></span></div>
-      <label className="manual-search"><Icon name="search" size={18} /><input ref={search} aria-label="搜索使用手册" placeholder="搜索问题、功能或操作…" value={query} onChange={event => setQuery(event.target.value)} maxLength={160} />{query && <button type="button" aria-label="清除手册搜索" onClick={() => { setQuery(""); search.current?.focus(); }}><Icon name="close" size={16} /></button>}</label>
+      <label className="manual-search"><Icon name="search" size={18} /><input ref={search} aria-label="搜索使用手册" placeholder="搜索问题、功能或操作…" value={query} onChange={event => setQuery(event.target.value)} />{query && <button type="button" aria-label="清除手册搜索" onClick={() => { setQuery(""); search.current?.focus(); }}><Icon name="close" size={16} /></button>}</label>
       <button className="manual-menu-toggle" aria-label="打开手册目录" aria-haspopup="dialog" aria-expanded={drawer} onClick={event => { dialogOpener.current = event.currentTarget; setDrawer(true); }}><Icon name="menu" size={19} /><span>目录</span></button>
     </header>
     <div className="manual-layout">

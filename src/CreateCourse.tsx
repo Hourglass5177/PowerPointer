@@ -80,7 +80,6 @@ export function CreateCourse({
           课程名称
           <input
             required
-            maxLength={100}
             value={name}
             onChange={(e) => setName(e.target.value)}
           />

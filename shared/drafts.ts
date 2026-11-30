@@ -46,6 +46,7 @@ export class DraftStore {
   get = (key: string): ChatDraft => {
     if (!this.values.has(key)) {
       let d = emptyDraft();
+      if (key.includes("-new:")) { try { d = { ...d, ...JSON.parse(this.storage?.getItem("lecture-chat-preferences") || "{}") }; } catch {} }
       try {
         const saved = JSON.parse(this.storage?.getItem(key) || "null");
         if (
@@ -75,6 +76,10 @@ export class DraftStore {
     };
     if (!keepRequest) next.request = undefined;
     this.values.set(key, next);
+    const fields = ["model", "connectionId", "reasoningEffort", "answerLength", "assistantId", "textOnly", "agentTools", "webSearch"] as const;
+    if (fields.some(f => Object.prototype.hasOwnProperty.call(changes, f))) {
+      try { const prefs = Object.fromEntries(fields.map(f => [f, next[f]])); this.storage?.setItem("lecture-chat-preferences", JSON.stringify(prefs)); } catch {}
+    }
     try {
       this.storage?.setItem(key, JSON.stringify(next));
       this.error = "";

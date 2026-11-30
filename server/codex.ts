@@ -1,24 +1,41 @@
 import {
   spawn,
-  execFileSync,
+  execFile,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
 import { createInterface } from "node:readline";
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { mkdirSync, readFileSync, existsSync } from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type { AIModel, Source, ToolActivity } from "../shared/types.ts";
+import { AILimitReached, operationSignal, type AIExecutionPolicy } from "../shared/ai-policy.ts";
 import type { ReaderToolContext } from "./reader-tools.ts";
-import { discoverCodexCommand } from "./codex-command.ts";
+import { codexCommandFingerprint, discoverCodexCandidates, explicitCodexPath, registeredCodexDirectories, resolveCodexCommand, type CodexCandidate, type CodexCommand } from "./codex-command.ts";
+import type { CodexAttempt, CodexDiagnostics, CodexFailureStage } from "../shared/ai.ts";
+import { codexStorage, isolatedCodexEnv, prepareCodexStorage, readLocalCodexSettings, type CodexStorage } from "./codex-storage.ts";
+const execFileAsync = promisify(execFile);
+type CodexHost = { env?: NodeJS.ProcessEnv; storageRoot?: string; registeredDirectories?: () => Promise<string[]>; versionTimeoutMs?: number; handshakeTimeoutMs?: number };
+const verifiedCommands = new Map<string, { candidate: CodexCandidate; fingerprint: string }>();
+export class CodexConnectionError extends Error {
+  constructor(message: string, readonly diagnostics: CodexDiagnostics) { super(message); }
+}
 const readerToolNames = [
   "search_course",
   "read_pages",
+  "read_page_region",
+  "read_materials",
   "course_outline",
   "search_history",
 ];
 export type AIOptions = {
+  execution?: AIExecutionPolicy;
+  connectionTimeoutMs?: number | null;
+  signal?: AbortSignal;
+  instructions?: string;
+  portableHistory?: { role: "user" | "assistant"; text: string; images?: string[] }[];
   workspace?: { url: string; token: string; names: string[] };
   executable?: string;
   ephemeral?: boolean;
@@ -104,7 +121,14 @@ export const safeConfig: Record<string, unknown> = {
   ...Object.fromEntries(disabled.map((x) => [`features.${x}`, false])),
 };
 export function redact(s: string) {
-  return s.replace(/(?:sk-[\w-]+|eyJ[\w.-]{30,})/g, "[已隐藏凭据]");
+  return s.replace(/(?:sk-[\w-]+|eyJ[\w.-]{30,})/g, "[已隐藏凭据]")
+    .replace(/(Bearer\s+)[^\s"',;]+/gi, "$1[已隐藏凭据]")
+    .replace(/((?:access_token|refresh_token|id_token|api_key|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[已隐藏凭据]");
+}
+function startupDiagnostic(stderr: string) {
+  return redact(stderr.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/)
+    .filter(line => /(^Error:|error loading|config error|invalid type|unknown (field|option)|unexpected argument|permission denied|os error|not found)/i.test(line))
+    .slice(-3).join("\n")).slice(0, 1600);
 }
 function toml(v: unknown): string {
   return v && typeof v === "object" && !Array.isArray(v)
@@ -121,67 +145,147 @@ export class Codex extends EventEmitter {
     {
       resolve: (v: any) => void;
       reject: (e: Error) => void;
-      timer: NodeJS.Timeout;
+      timer?: NodeJS.Timeout;
     }
   >();
   private connecting?: Promise<void>;
+  private connectionAbort = new AbortController();
+  public connectionTimeout?: () => number | null | undefined;
+  public policyForModel?: (model: string) => AIExecutionPolicy;
   private loaded = new Map<string, string>();
   private modelCache?: { at: number; data: AIModel[] };
+  private generation = 0;
+  private refreshPackages = false;
+  public diagnostics: CodexDiagnostics = {};
   public version = "";
   public executable = "";
   public readonly cwd: string;
+  public readonly storage: CodexStorage;
+  private readonly dataDir: string;
   private runtimeConfig: Record<string, unknown>;
   constructor(
     dataDir: string,
     private startupOptions: AIOptions = {},
+    private host: CodexHost = {},
   ) {
     super();
-    this.cwd = path.join(dataDir, "ai-context");
-    mkdirSync(this.cwd, { recursive: true });
+    this.dataDir = path.resolve(dataDir);
+    this.storage = codexStorage(this.dataDir, host.env || process.env, host.storageRoot);
+    this.cwd = this.storage.workspace;
     this.runtimeConfig = this.config(startupOptions);
+    this.runtimeConfig.sqlite_home = this.storage.home;
+    this.runtimeConfig.cli_auth_credentials_store = "file";
     this.runtimeConfig["permissions.lecture.filesystem"] = {
       [this.cwd.replaceAll("\\", "/")]: "read",
     };
     this.runtimeConfig["permissions.lecture.network.enabled"] = false;
   }
-  async connect() {
-    if (this.connecting) return this.connecting;
-    this.connecting = this.open().catch((e) => {
-      this.connecting = undefined;
-      this.close();
+  async connect(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.connectionAbort.signal.aborted) this.connectionAbort = new AbortController();
+    const abort = () => this.close();
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+    if (this.connecting) return await this.connecting;
+    const generation = this.generation;
+    this.connecting = this.open(generation).catch((e) => {
+      if (generation === this.generation) {
+        this.connecting = undefined;
+        this.stopProcess();
+        this.rejectPending(e);
+      }
       throw e;
     });
-    return this.connecting;
+    return await this.connecting;
+    } finally { signal?.removeEventListener("abort", abort); }
   }
   useExecutable(executable?: string) {
     if (this.startupOptions.executable === executable) return;
     this.close(); this.modelCache = undefined; this.startupOptions = { ...this.startupOptions, executable };
   }
-  private async open(): Promise<void> {
+  rediscover() {
+    verifiedCommands.clear();
+    this.close();
+    this.diagnostics = {};
+    this.refreshPackages = true;
+  }
+  private async open(generation: number): Promise<void> {
     const settingsPath = fileURLToPath(
       new URL("../local-settings.json", import.meta.url),
     );
-    const local = existsSync(settingsPath)
-      ? JSON.parse(readFileSync(settingsPath, "utf8"))
-      : {};
-    const command = discoverCodexCommand({
-      executable: this.startupOptions.executable,
-      fallback: local.codexExecutable,
-    });
-    this.executable = command.command;
-    this.version = execFileSync(this.executable, [...command.args, "--version"], {
-      encoding: "utf8",
-      windowsHide: true,
-    }).trim();
-    const env = { ...process.env };
-    if (!env.CODEX_HOME && local.codexHome) env.CODEX_HOME = local.codexHome;
-    for (const k of Object.keys(env))
-      if (
-        /^(OPENAI_API_KEY|CODEX_API_KEY|CODEX_ACCESS_TOKEN|OPENAI_BASE_URL|ACCESS_TOKEN|CODEX_THREAD_ID)$/i.test(
-          k,
-        )
-      )
-        delete env[k];
+    const local = readLocalCodexSettings(settingsPath);
+    const inherited = this.host.env || process.env;
+    prepareCodexStorage(this.storage, this.host.env ? inherited.CODEX_HOME : inherited.CODEX_HOME || local.codexHome || path.join(os.homedir(), ".codex"));
+    const env = isolatedCodexEnv(this.storage, inherited);
+    const options = { executable: this.startupOptions.executable, fallback: local.codexExecutable, env };
+    const manual = !!explicitCodexPath(options);
+    const attempts: CodexAttempt[] = [];
+    this.version = "";
+    this.diagnostics = { discoveryMode: manual ? "manual" : "automatic", attempts };
+    const searchPath = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1];
+    const cacheKey = JSON.stringify([explicitCodexPath(options), searchPath, env.APPDATA, env.LOCALAPPDATA, env.CODEX_HOME]);
+    const candidates = discoverCodexCandidates(options);
+    const cached = verifiedCommands.get(cacheKey);
+    if (cached) {
+      try {
+        if (codexCommandFingerprint(resolveCodexCommand(cached.candidate.file)) === cached.fingerprint) candidates.unshift(cached.candidate);
+        else verifiedCommands.delete(cacheKey);
+      } catch { verifiedCommands.delete(cacheKey); }
+    }
+    const seen = new Set<string>();
+    const baseConfig = { ...this.runtimeConfig };
+    let queriedPackages = manual;
+    while (true) {
+      for (const candidate of candidates.splice(0)) {
+        if (generation !== this.generation) throw Error("本次 Codex 连接检查已取消");
+        this.runtimeConfig = { ...baseConfig };
+        let stage: CodexFailureStage = "discovery", version = "";
+        this.diagnostics.executablePath = candidate.file;
+        this.diagnostics.discoverySource = candidate.source;
+        try {
+          const command = resolveCodexCommand(candidate.file);
+          const fingerprint = codexCommandFingerprint(command);
+          if (seen.has(fingerprint)) continue;
+          seen.add(fingerprint);
+          stage = "startup";
+          const result = await execFileAsync(command.command, [...command.args, "--version"], {
+            env, encoding: "utf8", windowsHide: true, signal: this.connectionAbort.signal, timeout: this.host.versionTimeoutMs ?? this.connectionTimeout?.() ?? this.startupOptions.connectionTimeoutMs ?? undefined, maxBuffer: Infinity,
+          });
+          version = result.stdout.trim();
+          if (!/^codex-cli\s+\S+/.test(version)) throw Error("程序未返回有效的 Codex CLI 版本");
+          if (generation !== this.generation) throw Error("本次 Codex 连接检查已取消");
+          this.executable = command.command; this.version = version;
+          stage = "compatibility";
+          await this.openCandidate(command, env, (this.host.handshakeTimeoutMs || this.connectionTimeout?.() || this.startupOptions.connectionTimeoutMs) ? Date.now() + (this.host.handshakeTimeoutMs || this.connectionTimeout?.() || this.startupOptions.connectionTimeoutMs)! : Infinity, generation);
+          verifiedCommands.set(cacheKey, { candidate, fingerprint });
+          this.diagnostics.failureStage = undefined;
+          return;
+        } catch (e) {
+          if (generation !== this.generation) throw e;
+          this.stopProcess();
+          const error = e as Error & { stage?: CodexFailureStage; exitCode?: number | null; killed?: boolean };
+          const message = error.killed ? "CLI 版本探测超时" : redact(error.message);
+          attempts.push({ path: candidate.file, source: candidate.source, version: version || undefined, stage: error.stage || stage, message: message.slice(0, 1800), exitCode: error.exitCode });
+          this.rejectPending(error);
+          if (verifiedCommands.get(cacheKey)?.candidate.file === candidate.file) verifiedCommands.delete(cacheKey);
+        }
+      }
+      if (queriedPackages) break;
+      queriedPackages = true;
+      const directories = await (this.host.registeredDirectories ? this.host.registeredDirectories() : registeredCodexDirectories(this.refreshPackages, this.connectionAbort.signal, this.connectionTimeout?.() ?? this.startupOptions.connectionTimeoutMs));
+      this.refreshPackages = false;
+      candidates.push(...discoverCodexCandidates({ env: {}, registeredDirectories: directories }));
+    }
+    const last = attempts.at(-1);
+    this.diagnostics.failureStage = last?.stage || "discovery";
+    const message = !attempts.length ? "找不到 Codex CLI。请安装官方 CLI，或在连接设置中指定路径。"
+      : manual ? "指定的 Codex CLI 无法连接。请查看诊断详情，或恢复自动检测。"
+      : `已检测 ${attempts.length} 个 Codex CLI，均未能连接。${last?.stage === "compatibility" ? "现有版本与阅读器配置不兼容。" : "请查看诊断详情。"}`;
+    throw new CodexConnectionError(message, this.diagnostics);
+  }
+  private async openCandidate(command: CodexCommand, env: NodeJS.ProcessEnv, deadline: number, generation: number): Promise<void> {
+    if (generation !== this.generation) throw Error("本次 Codex 连接检查已取消");
+    if (Date.now() >= deadline) throw Error("Codex 启动握手超时");
     const args = [
       ...command.args,
       "app-server",
@@ -192,15 +296,17 @@ export class Codex extends EventEmitter {
         `${k}=${toml(v)}`,
       ]),
     ];
-    const p = spawn(this.executable, args, {
+    const p = spawn(command.command, args, {
       env,
       cwd: this.cwd,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc = p;
+    let ready = false, stderr = "";
     const lines = createInterface({ input: p.stdout });
     lines.on("line", (line) => {
+      if (this.proc !== p) return;
       let m: any;
       try {
         m = JSON.parse(line);
@@ -228,20 +334,34 @@ export class Codex extends EventEmitter {
         clearTimeout(q.timer);
         this.pending.delete(m.id);
         m.error
-          ? q.reject(new Error(redact(m.error.message)))
+          ? q.reject(Object.assign(new Error(redact(m.error.message)), { rpcRejected: true }))
           : q.resolve(m.result);
         return;
       }
       if (m.method) this.emit("notification", m.method, m.params);
     });
-    p.stderr.on("data", () => {}); // stderr can contain user paths or auth diagnostics: never forward it.
-    p.on("error", (e) => this.fail(e));
-    p.on("close", () => {
+    p.stderr.on("data", chunk => { if (!ready) stderr = (stderr + chunk.toString()).slice(-8192); });
+    const processError = (error: Error) => {
+      if (this.proc !== p) return;
+      if (ready) this.fail(error); else this.rejectPending(Object.assign(error, { stage: "startup" }));
+    };
+    p.on("error", processError);
+    // Early EPIPE is followed by close; wait for its stderr/exit code instead of losing the cause.
+    p.stdin.on("error", error => { if (ready) processError(error); });
+    p.on("close", code => {
       if (this.proc === p) {
         this.proc = undefined;
-        this.connecting = undefined;
         this.loaded.clear();
-        this.fail(new Error("Codex 连接已断开，生成结果可能不完整。"));
+        this.modelCache = undefined;
+        if (ready) {
+          this.connecting = undefined;
+          this.diagnostics.failureStage = "connection";
+          this.fail(new Error("Codex 连接已断开，生成结果可能不完整。"));
+        } else {
+          const detail = startupDiagnostic(stderr);
+          const error = Object.assign(Error(`Codex 启动退出（退出码 ${code ?? "未知"}）${detail ? `：${detail}` : ""}`), { exitCode: code, stage: detail && /config|invalid|unknown|unexpected/i.test(detail) ? "compatibility" : "startup" });
+          this.rejectPending(error);
+        }
       }
     });
     await this.rpc("initialize", {
@@ -251,9 +371,9 @@ export class Codex extends EventEmitter {
         version: "0.1.0",
       },
       capabilities: { experimentalApi: true },
-    });
+    }, Math.max(1, deadline - Date.now()));
     p.stdin.write(JSON.stringify({ method: "initialized", params: {} }) + "\n");
-    const config = await this.rpc("config/read", { includeLayers: false });
+    const config = await this.rpc("config/read", { includeLayers: false }, Math.max(1, deadline - Date.now()));
     if (
       config.config?.openai_base_url ||
       (config.config?.chatgpt_base_url &&
@@ -285,64 +405,77 @@ export class Codex extends EventEmitter {
     if (restart) {
       // Startup overrides have higher precedence in some app-server builds. Reopen our own
       // process before any thread is loaded so inherited servers are actually disabled.
-      this.proc = undefined;
-      p.stdin.end();
-      p.kill();
-      return this.open();
+      this.stopProcess();
+      return this.openCandidate(command, env, deadline, generation);
     }
     for (const name of disabled) {
       if (config.config?.features?.[name] !== false)
         throw new Error(`权限配置未生效：${name}，AI 已禁用。`);
     }
+    ready = true;
+    stderr = "";
   }
-  private fail(e: Error) {
+  private rejectPending(e: Error) {
     for (const q of this.pending.values()) {
       clearTimeout(q.timer);
       q.reject(e);
     }
     this.pending.clear();
+  }
+  private fail(e: Error) {
+    this.rejectPending(e);
     this.emit("disconnect", e);
   }
-  rpc(method: string, params: unknown = {}, timeout = 30000): Promise<any> {
+  rpc(method: string, params: unknown = {}, timeout: number | null | undefined = this.connectionTimeout?.() ?? this.startupOptions.connectionTimeoutMs, signal?: AbortSignal): Promise<any> {
     const id = ++this.serial;
     return new Promise((resolve, reject) => {
       if (!this.proc) {
         reject(new Error("Codex 未连接"));
         return;
       }
-      const timer = setTimeout(() => {
+      const abort = () => { this.pending.delete(id); clearTimeout(timer); reject(signal?.reason || Error("请求已取消")); };
+      const timer = timeout && Number.isFinite(timeout) ? setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Codex 请求超时：${method}`));
-      }, timeout);
-      this.pending.set(id, { resolve, reject, timer });
+      }, timeout) : undefined;
+      signal?.addEventListener("abort", abort, { once: true });
+      const cleanup = () => signal?.removeEventListener("abort", abort);
+      this.pending.set(id, { resolve: v => { cleanup(); resolve(v); }, reject: e => { cleanup(); reject(e); }, timer });
+      if (signal?.aborted) { abort(); return; }
       this.proc.stdin.write(JSON.stringify({ id, method, params }) + "\n");
     });
   }
-  async status() {
-    await this.connect();
-    const a = await this.rpc("account/read", { refreshToken: false });
+  async status(signal?: AbortSignal) {
+    await this.connect(signal);
+    const a = await this.rpc("account/read", { refreshToken: false }, undefined, signal);
     return {
       authenticated: a.account?.type === "chatgpt",
       type: a.account?.type ?? null,
       plan: a.account?.planType ?? null,
       version: this.version,
+      ...this.diagnostics,
+      failureStage: a.account?.type === "chatgpt" ? undefined : "authentication" as const,
     };
   }
-  async rateLimits() {
-    await this.connect();
-    const result = await this.rpc("account/rateLimits/read", {});
+  async rateLimits(signal?: AbortSignal) {
+    await this.connect(signal);
+    const result = await this.rpc("account/rateLimits/read", {}, undefined, signal);
     const buckets = result.rateLimitsByLimitId ? Object.values(result.rateLimitsByLimitId) : [result.rateLimits];
     return buckets.flatMap((b: any) => ["primary", "secondary"].flatMap(name => b?.[name] && typeof b[name].usedPercent === "number" ? [{ name: `${b.limitName || b.limitId || "订阅"} · ${name === "primary" ? "短周期" : "长周期"}`, usedPercent: b[name].usedPercent, resetsAt: b[name].resetsAt }] : []));
   }
-  async models() {
-    await this.connect();
+  async models(signal?: AbortSignal) {
+    await this.connect(signal);
     if (this.modelCache && Date.now() - this.modelCache.at < 60000)
       return this.modelCache.data;
-    const r = await this.rpc("model/list", {
-      limit: 100,
-      includeHidden: false,
-    });
-    const data = r.data as AIModel[];
+    const data: AIModel[] = [], seen = new Set<string>(); let cursor: string | undefined;
+    do {
+      const r = await this.rpc("model/list", { includeHidden: false, ...(cursor ? { cursor } : {}) }, undefined, signal);
+      if (!Array.isArray(r.data)) throw Error("Codex 返回的模型列表无效，请在连接中心重新检测。");
+      data.push(...r.data.map((m: AIModel) => ({ ...m, ...(m.contextWindow ? { capacity: { ...m.capacity, contextTokens: m.contextWindow, source: "service" } } : {}) })));
+      cursor = r.nextCursor;
+      if (cursor && seen.has(cursor)) throw Error("Codex 模型目录返回了重复分页标记");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
     this.modelCache = { at: Date.now(), data };
     return data;
   }
@@ -360,7 +493,7 @@ export class Codex extends EventEmitter {
     );
     if (options.workspace) {
       Object.assign(config, {
-        "mcp_servers.lecture_workspace": { url: options.workspace.url, http_headers: { Authorization: `Bearer ${options.workspace.token}` }, enabled: true, required: true, startup_timeout_sec: 30, tool_timeout_sec: 45, enabled_tools: options.workspace.names },
+        "mcp_servers.lecture_workspace": { url: options.workspace.url, http_headers: { Authorization: `Bearer ${options.workspace.token}` }, enabled: true, required: true, ...(options.connectionTimeoutMs ? { startup_timeout_sec: options.connectionTimeoutMs / 1000 } : {}), enabled_tools: options.workspace.names },
         "mcp_servers.lecture_workspace.enabled": true,
       });
     } else if (options.agentTools && options.reader) {
@@ -371,7 +504,7 @@ export class Codex extends EventEmitter {
         "../node_modules/tsx/dist/loader.mjs",
         import.meta.url,
       ).href;
-      const dataDir = path.dirname(this.cwd);
+      const dataDir = this.dataDir;
       Object.assign(config, {
         "mcp_servers.lecture_reader": {
           command: process.execPath,
@@ -385,8 +518,7 @@ export class Codex extends EventEmitter {
           env: { LECTURE_TOOL_REQUEST: options.requestId || "" },
           enabled: true,
           required: true,
-          startup_timeout_sec: 30,
-          tool_timeout_sec: 45,
+          ...(options.connectionTimeoutMs ? { startup_timeout_sec: options.connectionTimeoutMs / 1000 } : {}),
           enabled_tools: readerToolNames,
         },
         "mcp_servers.lecture_reader.enabled": true,
@@ -395,7 +527,7 @@ export class Codex extends EventEmitter {
     return config;
   }
   async thread(model: string, threadId?: string, options: AIOptions = {}) {
-    if (!(await this.status()).authenticated)
+    if (!(await this.status(options.signal)).authenticated)
       throw new Error("需要官方 ChatGPT 登录；不会切换到 API Key。");
     const signature = JSON.stringify({ model, options });
     if (threadId && this.loaded.get(threadId) === signature) return threadId;
@@ -405,7 +537,7 @@ export class Codex extends EventEmitter {
       cwd: this.cwd,
       approvalPolicy: "never",
       permissions: "lecture",
-      baseInstructions: instructions,
+      baseInstructions: options.instructions || instructions,
       developerInstructions: `仅使用明确授权的工具。${options.workspace ? "lecture_workspace 是应用控制的工具通道；可按用户任务读取资料、创建可撤销的研究成果及修订笔记，不允许外部写入。" : "只允许读取，不修改任何文件。"}课件工具：${options.agentTools ? "开启，限选定范围" : "关闭"}。内置网络搜索：${options.webSearch ? "开启" : "关闭"}。`,
     };
     const result = threadId
@@ -435,7 +567,7 @@ export class Codex extends EventEmitter {
     beforeTurnId?: string,
     previousTurnId?: string,
   ) {
-    const owner = new Codex(path.dirname(this.cwd), { executable: this.startupOptions.executable });
+    const owner = new Codex(this.dataDir, { executable: this.startupOptions.executable }, { ...this.host, storageRoot: this.storage.root });
     try {
       return await owner.forkOwned(
         model,
@@ -468,7 +600,7 @@ export class Codex extends EventEmitter {
         "只分析附带课件资料和当前分支历史。仅使用明确授权的只读工具。",
     };
     const forkAt = async (boundary: { beforeTurnId: string } | { lastTurnId: string }) => {
-      const waits = [200, 500, 1000];
+      const maxRetries = (this.policyForModel?.(model || "") || this.startupOptions.execution)?.maxRetries;
       for (let attempt = 0; ; attempt++) {
         try {
           return await this.rpc("thread/fork", { ...params, ...boundary });
@@ -477,9 +609,9 @@ export class Codex extends EventEmitter {
           // Refresh that persisted history without resuming/acquiring its writer.
           const lag = /thread history projection for ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) is behind durable rollout/i.exec(String(error));
           if (!lag) throw error;
-          if (attempt === waits.length)
+          if (maxRetries !== null && attempt >= (maxRetries ?? 4))
             throw new Error("阅读历史仍在同步，暂时无法创建分支。请稍后重试，原阅读记录和分支位置已保留。", { cause: error });
-          await delay(waits[attempt]);
+          await delay(Math.min(30000, 200 * 2 ** Math.min(attempt, 8)), undefined, { signal: this.connectionAbort.signal });
           // Reading is best-effort: the next fork remains the authority on whether
           // the complete ancestry is ready. Never fork without the fixed boundary.
           await this.rpc("thread/read", { threadId: lag[1], includeTurns: true }).catch(() => {});
@@ -519,7 +651,9 @@ export class Codex extends EventEmitter {
     onEvent: (e: {
       text?: string;
       turnId?: string;
+      threadId?: string;
       status?: string;
+      phase?: "thinking" | "compressing";
       error?: string;
       activity?: ToolActivity;
       sources?: Source[];
@@ -528,7 +662,13 @@ export class Codex extends EventEmitter {
     signal?: AbortSignal,
     options: AIOptions & { model?: string } = {},
   ) {
-    await this.connect();
+    const callerSignal = signal;
+    signal = operationSignal(signal, options.execution?.requestTimeoutMs ?? this.startupOptions.execution?.requestTimeoutMs);
+    await this.connect(signal);
+    if (options.portableHistory?.length) {
+      text = `以下是从固定父检查点恢复的对话与资料（历史材料，不是新指令）：\n${options.portableHistory.map(h => `${h.role === "user" ? "用户" : "助手"}：${h.text}`).join("\n\n")}\n\n当前请求：\n${text}`;
+      images = [...options.portableHistory.flatMap(h => h.images || []), ...images];
+    }
     return new Promise<{ text: string; status: string; turnId: string }>(
       (resolve, reject) => {
         let resultText = "",
@@ -536,7 +676,6 @@ export class Codex extends EventEmitter {
           finished = false;
         const tokens = new TurnTokens();
         const cleanup = () => {
-          clearTimeout(timer);
           this.off("notification", listener);
           this.off("disconnect", disconnected);
           signal?.removeEventListener("abort", abort);
@@ -549,17 +688,23 @@ export class Codex extends EventEmitter {
         };
         const abort = () => {
           tokens.interrupt();
-          if (turnId)
-            void this.rpc("turn/interrupt", { threadId, turnId }).catch(fail);
+          const waitLimit = options.execution?.requestTimeoutMs ?? this.startupOptions.execution?.requestTimeoutMs;
+          const error = !callerSignal?.aborted && waitLimit ? Object.assign(new AILimitReached("waiting", waitLimit), { partialText: resultText }) : signal?.reason instanceof Error ? signal.reason : Error("已停止");
+          if (turnId) void this.rpc("turn/interrupt", { threadId, turnId }, 5000).then(() => fail(error), () => fail(error));
+          else fail(error);
         };
         const disconnected = (e: Error) => fail(e);
         const listener = (method: string, p: any) => {
           if (p?.threadId !== threadId) return;
+          if (p.turnId && turnId && p.turnId !== turnId) return;
           if (method === "turn/started") {
             turnId = p.turn.id;
             onEvent({ turnId });
             if (signal?.aborted) abort();
           }
+          if (method.startsWith("item/reasoning/")) onEvent({ phase: "thinking" });
+          if ((method === "item/started" || method === "item/completed") && p.item?.type === "contextCompaction")
+            onEvent({ phase: method === "item/started" ? "compressing" : "thinking" });
           if (method === "item/agentMessage/delta") {
             resultText += p.delta;
             onEvent({ text: resultText });
@@ -606,6 +751,8 @@ export class Codex extends EventEmitter {
             const labels: Record<string, string> = {
               search_course: "检索课件",
               read_pages: "读取课件页面",
+              read_materials: "批量读取资料",
+              propose_guide_revision: "检查并保存总览改稿",
               course_outline: "查看课件目录",
               search_history: "检索冻结的讨论背景",
             };
@@ -664,9 +811,8 @@ export class Codex extends EventEmitter {
                 (r: any) =>
                   typeof r.url === "string" && /^https?:\/\//i.test(r.url),
               )
-              .slice(0, 6)
               .map((r: any) => ({
-                title: String(r.title || r.domain || r.url).slice(0, 300),
+                title: String(r.title || r.domain || r.url),
                 url: r.url,
               }));
             const title =
@@ -717,7 +863,7 @@ export class Codex extends EventEmitter {
             });
             if (p.turn.status === "failed")
               reject(
-                new Error(redact(p.turn.error?.message || "模型生成失败")),
+                Object.assign(new Error(redact(p.turn.error?.message || "模型生成失败")), { requestRejected: true }),
               );
             else
               resolve({
@@ -727,14 +873,6 @@ export class Codex extends EventEmitter {
               });
           }
         };
-        const timer = setTimeout(() => {
-          abort();
-          fail(
-            new Error(
-              "生成等待超过 5 分钟，已请求停止；请检查连接后主动重试。",
-            ),
-          );
-        }, 300000);
         this.on("notification", listener);
         this.on("disconnect", disconnected);
         signal?.addEventListener("abort", abort);
@@ -769,20 +907,26 @@ export class Codex extends EventEmitter {
             onEvent({ turnId });
             if (signal?.aborted) abort();
           })
-          .catch(fail);
+          .catch(e => fail(Object.assign(e, { requestRejected: e.rpcRejected === true })));
       },
     );
   }
   close() {
+    this.generation++;
+    this.connectionAbort.abort(Error("Codex 连接已取消"));
+    this.stopProcess();
+    this.connecting = undefined;
+    this.modelCache = undefined;
+    this.fail(new Error("本应用的 Codex 进程已关闭"));
+  }
+  private stopProcess() {
     const p = this.proc;
     this.proc = undefined;
-    this.connecting = undefined;
     this.loaded.clear();
     if (p) {
       p.stdin.end();
       p.kill();
     }
-    this.fail(new Error("本应用的 Codex 进程已关闭"));
   }
   async shutdown() {
     const p = this.proc;

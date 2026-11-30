@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { AIModel, AISettings } from "../shared/types.ts";
-import { modelKey, profileLabels, selectedModel } from "../shared/ai.ts";
+import { modelKey, profileLabels, selectedModel, modelEfforts, defaultEffort } from "../shared/ai.ts";
 import type { useAIConfig } from "./useAIConfig.ts";
 
 export { selectedModel };
@@ -16,8 +16,8 @@ export function ModelList({ models, value, onChange, ai, onDone }: { models: AIM
   }).sort((a, b) => Number(!!prefs?.favorites.includes(modelKey(b.connectionId, b.model))) - Number(!!prefs?.favorites.includes(modelKey(a.connectionId, a.model))));
   const pick = async (m: AIModel) => {
     const key = modelKey(m.connectionId, m.model);
-    onChange({ connectionId: m.connectionId || "codex", model: m.model, reasoningEffort: undefined, textOnly: m.capabilities?.vision === false ? true : value.textOnly });
-    try { await ai.savePreferences({ recent: [key, ...(prefs?.recent || []).filter(x => x !== key)].slice(0, 30) }); } catch (e) { setError((e as Error).message); }
+    onChange({ connectionId: m.connectionId || "codex", model: m.model, reasoningEffort: value.reasoningEffort && modelEfforts(m).includes(value.reasoningEffort) ? value.reasoningEffort : defaultEffort(m), textOnly: m.capabilities?.vision === false ? true : value.textOnly });
+    try { await ai.savePreferences({ recent: [key, ...(prefs?.recent || []).filter(x => x !== key)] }); } catch (e) { setError((e as Error).message); }
     onDone?.();
   };
   return <div className="ai-model-list">
@@ -37,7 +37,7 @@ export function ModelList({ models, value, onChange, ai, onDone }: { models: AIM
 }
 export function ModelSelect({ models, value, onChange, ai }: { models: AIModel[]; value: AISettings; onChange: (v: AISettings) => void; ai: AIState }) {
   const selected = selectedModel(models, value, ai.config?.preferences.defaultConnectionId);
-  return <select aria-label="模型与连接" value={selected ? modelKey(selected.connectionId, selected.model) : ""} onChange={e => { const m = models.find(m => modelKey(m.connectionId, m.model) === e.target.value); if (m) onChange({ connectionId: m.connectionId || "codex", model: m.model, reasoningEffort: undefined, textOnly: m.capabilities?.vision === false ? true : value.textOnly }); }}><option value="">选择模型</option>{(ai.config?.connections || []).map(c => <optgroup key={c.id} label={c.name}>{models.filter(m => (m.connectionId || "codex") === c.id).map(m => <option key={m.model} value={modelKey(c.id, m.model)}>{ai.config?.preferences.names[modelKey(c.id, m.model)] || m.displayName}{m.capabilities?.vision === false ? "（文字）" : ""}</option>)}</optgroup>)}</select>;
+  return <select aria-label="模型与连接" value={selected ? modelKey(selected.connectionId, selected.model) : ""} onChange={e => { const m = models.find(m => modelKey(m.connectionId, m.model) === e.target.value); if (m) onChange({ connectionId: m.connectionId || "codex", model: m.model, reasoningEffort: value.reasoningEffort && modelEfforts(m).includes(value.reasoningEffort) ? value.reasoningEffort : defaultEffort(m), textOnly: m.capabilities?.vision === false ? true : value.textOnly }); }}><option value="">选择模型</option>{(ai.config?.connections || []).map(c => <optgroup key={c.id} label={c.name}>{models.filter(m => (m.connectionId || "codex") === c.id).map(m => <option key={m.model} value={modelKey(c.id, m.model)}>{ai.config?.preferences.names[modelKey(c.id, m.model)] || m.displayName}{m.capabilities?.vision === false ? "（文字）" : ""}</option>)}</optgroup>)}</select>;
 }
 export function AssistantSelect({ ai, value, onChange }: { ai: AIState; value: AISettings; onChange: (v: AISettings, scope?: "page" | "nearby" | "full") => void }) {
   return <select aria-label="选择助手" value={value.assistantId || "explain"} onChange={e => { const a = ai.config?.assistants.find(a => a.id === e.target.value); if (a) onChange({ ...a.settings, assistantId: a.id }, a.scope); }}>{(ai.config?.assistants || []).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select>;

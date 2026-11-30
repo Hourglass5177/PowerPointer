@@ -1,3 +1,4 @@
+import { BufferedTextarea, BufferedInput } from "./BufferedInput.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { panViewportUpdate, zoomViewport, type MindMapPan } from "./mindMapViewport.ts";
 import type { Reader } from "./useReader.ts";
@@ -33,7 +34,7 @@ function CommitInput({ value, onCommit, ariaLabel, className }: { value: string;
     if (next && next !== value) onCommit(next);
     else setDraft(value);
   };
-  return <input className={className} aria-label={ariaLabel} value={draft} onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => {
+  return <BufferedInput className={className} aria-label={ariaLabel} value={draft} onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => {
     if (event.key === "Enter") { event.preventDefault(); commit(); event.currentTarget.blur(); }
     else if (event.key === "Escape") { setDraft(value); event.currentTarget.blur(); }
   }} />;
@@ -45,7 +46,7 @@ function InlineNodeEditor({ node, onCommit, onClose }: { node: MindMapNode; onCo
     if (!cancelled.current && value.trim() && value.trim() !== node.text) onCommit(value.trim());
     onClose();
   };
-  return <input autoFocus className="mind-map-inline-input" aria-label="编辑节点标题" value={value} onChange={event => setValue(event.target.value)} onBlur={commit} onKeyDown={event => {
+  return <BufferedInput autoFocus className="mind-map-inline-input" aria-label="编辑节点标题" value={value} onChange={event => setValue(event.target.value)} onBlur={commit} onKeyDown={event => {
     event.stopPropagation();
     if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); }
     else if (event.key === "Escape") { cancelled.current = true; onClose(); }
@@ -79,13 +80,13 @@ function NodeInspector({ node, root, documents, currentReadingDocument, panelRef
       </div> : <p className="mind-map-source-hint">尚未关联课件，可在下方选择对应 PPT 和页码。</p>}
     </section>
     <div className="mind-map-inspector-heading"><strong>{root ? "中心主题" : "节点"}</strong><small>{childCount} 个子节点</small></div>
-    <label>标题<textarea rows={2} value={text} maxLength={160} onChange={event => setText(event.target.value)} onBlur={() => {
+    <label>标题<BufferedTextarea rows={2} value={text} onChange={event => setText(event.target.value)} onBlur={() => {
       const value = text.trim(); if (value && value !== node.text) onPatch({ text: value }); else setText(node.text);
     }} /></label>
-    <label>知识简介<textarea aria-label="知识简介" rows={4} value={summary} maxLength={1200} placeholder="简要说明这个知识点是什么、关键条件和作用" onChange={event => setSummary(event.target.value)} onBlur={() => {
+    <label>知识简介<BufferedTextarea aria-label="知识简介" rows={4} value={summary} placeholder="简要说明这个知识点是什么、关键条件和作用" onChange={event => setSummary(event.target.value)} onBlur={() => {
       const value = summary.trim(); if (value !== (node.summary || "")) onPatch({ summary: value || undefined });
     }} /></label>
-    <label>备注<textarea aria-label="备注" rows={5} value={note} maxLength={4000} onChange={event => setNote(event.target.value)} onBlur={() => {
+    <label>备注<BufferedTextarea aria-label="备注" rows={5} value={note} onChange={event => setNote(event.target.value)} onBlur={() => {
       const value = note.trim(); if (value !== (node.note || "")) onPatch({ note: value || undefined });
     }} /></label>
     <fieldset className="mind-map-colors"><legend>分支颜色</legend>{MIND_MAP_COLORS.map(color => <button key={color} type="button" title={color} aria-label={`使用颜色 ${color}`} aria-pressed={(node.color || MIND_MAP_COLORS[0]) === color} style={{ background: color }} onClick={() => onPatch({ color })} />)}</fieldset>
@@ -236,7 +237,7 @@ export function MindMapWorkspace({ r }: { r: Reader }) {
     const next = update(current); if (next === current) return;
     try { validateMindMapNodes(next.nodes, next.rootId); }
     catch (cause) { setError((cause as Error).message); return; }
-    past.current = [...past.current.slice(-79), current]; future.current = [];
+    past.current = [...past.current, current]; future.current = [];
     mapRef.current = next; setMap(next); markDirty(next);
   };
   const replaceAfterHistory = (next: MindMap) => {
@@ -315,7 +316,6 @@ export function MindMapWorkspace({ r }: { r: Reader }) {
     const actualParent = sibling ? selectedNode.parentId : selectedNode.id; if (!actualParent) return;
     const parent = current.nodes.find(node => node.id === actualParent)!, siblings = mindMapChildren(current.nodes, actualParent), id = crypto.randomUUID();
     const node: MindMapNode = { id, parentId: actualParent, text: "新主题", color: selectedNode.color || MIND_MAP_COLORS[0], side: parent.id === current.rootId ? siblings.length % 2 ? "left" : "right" : selectedNode.side };
-    if (current.nodes.length >= 300) { setError("每份导图最多 300 个节点，请拆分为多份导图。"); return; }
     commit(value => ({ ...value, nodes: [...value.nodes.map(item => item.id === actualParent ? { ...item, collapsed: false } : item), node] })); setSelectedId(id); setEditingId(id);
   };
   const removeNode = (id: string) => {
@@ -405,7 +405,6 @@ export function MindMapWorkspace({ r }: { r: Reader }) {
   const importMap = async (file: File) => {
     if (!target) return;
     try {
-      if (file.size > 1000000) throw Error("导图文件超过 1 MB，请精简节点备注后重试");
       const input = JSON.parse(await file.text()) as Partial<MindMap>;
       if (!Array.isArray(input.nodes) || typeof input.rootId !== "string") throw Error("文件不是 Power Pointer 思维导图");
       validateMindMapNodes(input.nodes as MindMapNode[], input.rootId);
@@ -495,7 +494,7 @@ export function MindMapWorkspace({ r }: { r: Reader }) {
         <div className="popover-panel">
           <ProfileButtons ai={r.ai} onChange={setSettings} />
           <label>模型<ModelSelect models={r.models} value={settings} ai={r.ai} onChange={value => setSettings({ ...settings, ...value })} /></label>
-          <label>生成重点<textarea rows={3} maxLength={500} value={focus} onChange={event => setFocus(event.target.value)} /></label>
+          <label>生成重点<BufferedTextarea rows={3} value={focus} onChange={event => setFocus(event.target.value)} /></label>
         </div>
       </details>
       <button className="primary mind-map-generate" disabled={generating || loading || !targetDocuments.length} onClick={() => void generate()}><Icon name="map" size={16} />{generating ? "正在生成" : "AI 生成初稿"}</button>
@@ -588,7 +587,7 @@ export function MindMapWorkspace({ r }: { r: Reader }) {
               onPointerUp={event => {
                 const state = drag.current; if (!state || state.pointerId !== event.pointerId || state.id !== node.id) return;
                 drag.current = undefined; const next = mapRef.current; if (!next || next === state.before) return;
-                past.current = [...past.current.slice(-79), state.before]; future.current = []; markDirty(next);
+                past.current = [...past.current, state.before]; future.current = []; markDirty(next);
               }}
               onPointerCancel={() => {
                 const state = drag.current; if (!state || state.id !== node.id) return;

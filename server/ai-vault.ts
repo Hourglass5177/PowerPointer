@@ -1,3 +1,4 @@
+import { applicationPolicy } from "./ai-policy.ts";
 import { spawn } from "node:child_process";
 import { Store } from "./store.ts";
 
@@ -10,7 +11,8 @@ export class SecretVault {
     return new Promise((resolve, reject) => {
       const p = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
       let output = "";
-      const timer = setTimeout(() => { p.kill(); reject(Error("凭据保险库响应超时")); }, 15000);
+      const timeout = applicationPolicy(this.store).connectionTimeoutMs;
+      const timer = timeout ? setTimeout(() => { p.kill(); reject(Error("已达到你设置的连接等待时间")); }, timeout) : undefined;
       p.stdout.on("data", b => { output += b.toString(); });
       p.stderr.resume();
       p.once("error", () => { clearTimeout(timer); reject(Error("无法启动 Windows 凭据保险库")); });

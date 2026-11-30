@@ -14,7 +14,7 @@ export function selectedOrBlock(event: React.MouseEvent, root: HTMLElement) {
     root.contains(selected.anchorNode) &&
     root.contains(selected.focusNode)
   )
-    return selected.toString().slice(0, 12000);
+    return selected.toString();
   const target = event.target as HTMLElement;
   const block = target.closest(
     "p,li,td,th,h1,h2,h3,h4,pre,blockquote,.textLayer span",
@@ -27,7 +27,7 @@ export function selectedOrBlock(event: React.MouseEvent, root: HTMLElement) {
     selected?.removeAllRanges();
     selected?.addRange(range);
   }
-  return text.slice(0, 12000);
+  return text;
 }
 export function requestPointer(detail: PointerRequest) {
   window.dispatchEvent(new CustomEvent("pointer:request", { detail }));

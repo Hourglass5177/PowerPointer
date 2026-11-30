@@ -17,6 +17,7 @@ import { Scheduler } from "../server/scheduler.ts";
 import type { AIConfig } from "../server/ai-config.ts";
 import type { ImportManager } from "../server/imports.ts";
 import { Codex } from "../server/codex.ts";
+import { retryAI } from "../server/ai-retry.ts";
 import type { ContextSnapshot, Document, KnowledgeReadSession, KnowledgeReadTurn, KnowledgeRevision } from "../shared/types.ts";
 
 function fixture(counts = [12, 6]) {
@@ -45,12 +46,12 @@ function fixture(counts = [12, 6]) {
       s.checkpoint = checkpoint(s, "fork"); store.put("knowledgeSession", s); after(s, input); return t;
     },
   });
-  const revision = (documentIds = docs.map(d => d.id)) => store.put<KnowledgeRevision>("knowledge", { id: randomUUID(), courseId: course.id, documentIds, courseDocumentIds: docs.map(d => d.id), state: "building", settings: { connectionId: "codex", model: "test", reasoningEffort: "low" }, chapters: documentIds.map(documentId => ({ documentId, summary: "", state: "queued", total: store.document(documentId)!.pages })), pages: [], summary: "", total: documentIds.reduce((n, d) => n + store.document(d)!.pages, 0), createdAt: new Date().toISOString(), cacheVersion: "reading-v4" });
+  const revision = (documentIds = docs.map(d => d.id)) => store.put<KnowledgeRevision>("knowledge", { id: randomUUID(), courseId: course.id, documentIds, courseDocumentIds: docs.map(d => d.id), state: "building", settings: { execution: { batchPages: 6 }, connectionId: "codex", model: "test", reasoningEffort: "low" }, chapters: documentIds.map(documentId => ({ documentId, summary: "", state: "queued", total: store.document(documentId)!.pages })), pages: [], summary: "", total: documentIds.reduce((n, d) => n + store.document(d)!.pages, 0), createdAt: new Date().toISOString(), cacheVersion: "reading-v4" });
   const reader = new ContinuousKnowledgeReader(store, courses, factory, r => store.put("knowledge", r));
   return { dir, store, docs, course, courses, calls, revision, reader, factory, setBefore(fn: typeof before) { before = fn; }, setAfter(fn: typeof after) { after = fn; }, closes: () => closes, close() { courses.close(); store.close(); assert.ok(path.resolve(dir).startsWith(path.join(os.tmpdir(), "reading-v4-"))); rmSync(dir, { recursive: true, force: true }); } };
 }
 
-test("60页图文完整覆盖，仅10批读取；所有章节固定同一课程起点", async () => {
+test("主动指定每批6页时完整读取60页；所有章节固定同一课程起点", async () => {
   const f = fixture([60, 6]);
   try {
     const r = f.revision(); await f.reader.run(r.id, new AbortController().signal);
@@ -73,7 +74,7 @@ test("60页图文完整覆盖，仅10批读取；所有章节固定同一课程�
 });
 
 test("长页面分段不截断、完成最后一段才计入覆盖", () => {
-  const text = "甲".repeat(50001), batches = readingBatches([{ page: 1, text }, { page: 2, text: "图表" }]);
+  const text = "甲".repeat(50001), batches = readingBatches([{ page: 1, text }, { page: 2, text: "图表" }], 6, 24000);
   assert.equal(batches.flat().filter(p => p.page === 1).map(p => p.text).join(""), text);
   assert.ok(batches.every(b => b.reduce((n, p) => n + p.text.length, 0) <= 24000 && b.length <= 6));
   assert.deepEqual(batches.flat().filter(p => p.part === p.parts - 1).map(p => p.page), [1, 2]);
@@ -195,8 +196,55 @@ test("已有历史与分支引用保留阅读线程及附件，无引用时才�
 });
 
 function config(protocol = "codex", contextWindow = 32000): AIConfig {
-  return { resolve: async (settings: object) => ({ settings: { ...settings, model: "test", connectionId: protocol }, connection: { id: protocol, protocol }, model: { model: "test", contextWindow } }), usage: () => {}, vault: { get: async () => "" } } as unknown as AIConfig;
+  return { applicationPolicy: () => ({}), resolve: async (settings: object) => ({ settings: { ...settings, model: "test", connectionId: protocol }, connection: { id: protocol, protocol }, model: { model: "test", contextWindow } }), usage: () => {}, vault: { get: async () => "" } } as unknown as AIConfig;
 }
+
+test("创建会话路由超时可自动恢复，沿用同一批次记录", async () => {
+  const f = fixture([1]); let starts = 0, sends = 0;
+  const worker = { thread: async () => { if (++starts === 1) throw Error("workspace routing discovery timed out"); return "remote"; }, rpc: async () => ({ thread: { turns: [] } }), shutdown: async () => {}, run: async () => { sends++; return { status: "completed", text: "已完成", turnId: "done" }; } } as unknown as Codex;
+  const runtime = new PersistentKnowledgeRuntime(f.store, config(), new Scheduler(), { worker: () => worker });
+  try {
+    const s = createReadingSession(f.store, f.course.id, [f.docs[0].id], { model: "test" }, "章节", 1, f.docs[0].id);
+    const signal = new AbortController().signal;
+    await retryAI(() => runtime.read(s.id, { key: "batch:0", prompt: "读取" }, signal), signal, () => {}, { wait: async () => {} });
+    assert.equal(starts, 2); assert.equal(sends, 1);
+    const saved = f.store.get<KnowledgeReadSession>("knowledgeSession", s.id)!;
+    assert.equal(saved.turns.length, 1); assert.equal(saved.turns[0].state, "completed");
+    assert.equal(saved.turns[0].requestPending, false);
+  } finally { await runtime.close(); f.close(); }
+});
+
+test("超时后远端仍在生成时只核对，完成后直接接回结果", async () => {
+  const f = fixture([1]); let sends = 0, reads = 0, prompt = "";
+  const worker = { thread: async () => "remote", shutdown: async () => {}, run: async (_id: string, text: string) => { sends++; prompt = text; throw Error("Codex 请求超时：turn/start"); }, rpc: async () => ({ thread: { turns: [{ id: "remote-turn", status: ++reads === 1 ? "inProgress" : "completed", items: [{ type: "userMessage", text: prompt }, { type: "agentMessage", phase: "final_answer", text: "远端完整结果" }] }] } }) } as unknown as Codex;
+  const runtime = new PersistentKnowledgeRuntime(f.store, config(), new Scheduler(), { worker: () => worker });
+  try {
+    const s = createReadingSession(f.store, f.course.id, [f.docs[0].id], {}, "章节", 1, f.docs[0].id), signal = new AbortController().signal;
+    const result = await retryAI(() => runtime.read(s.id, { key: "batch:0", prompt: "读取" }, signal), signal, () => {}, { wait: async () => {} });
+    assert.equal(sends, 1); assert.equal(reads, 2); assert.equal(result.answer, "远端完整结果");
+  } finally { await runtime.close(); f.close(); }
+});
+
+test("请求已发送但远端记录尚未可见时不重复发送", async () => {
+  const f = fixture([1]); let sends = 0;
+  const worker = { thread: async () => "remote", shutdown: async () => {}, run: async () => { sends++; throw Error("Codex 请求超时：turn/start"); }, rpc: async () => ({ thread: { turns: [] } }) } as unknown as Codex;
+  const runtime = new PersistentKnowledgeRuntime(f.store, config(), new Scheduler(), { worker: () => worker });
+  try {
+    const s = createReadingSession(f.store, f.course.id, [f.docs[0].id], {}, "章节", 1, f.docs[0].id), signal = new AbortController().signal;
+    await assert.rejects(retryAI(() => runtime.read(s.id, { key: "batch:0", prompt: "读取" }, signal), signal, () => {}, { wait: async () => {} }), /结果尚未确认.*自动重试 4 次/);
+    assert.equal(sends, 1); assert.equal(f.store.get<KnowledgeReadSession>("knowledgeSession", s.id)?.turns[0].requestPending, true);
+  } finally { await runtime.close(); f.close(); }
+});
+
+test("同一请求先失败后完成时优先读取最新结果，不受旧轮次编号影响", async () => {
+  const f = fixture([1]); let sends = 0;
+  const s = createReadingSession(f.store, f.course.id, [f.docs[0].id], {}, "章节", 1, f.docs[0].id);
+  const id = randomUUID(); s.threadId = "remote"; s.turns.push({ id, key: "batch:0", prompt: "读取", sources: [], images: [], pages: [], answer: "", state: "failed", runtimeTurnId: "old" }); f.store.put("knowledgeSession", s);
+  const worker = { thread: async () => "remote", shutdown: async () => {}, run: async () => { sends++; throw Error("不应发送"); }, rpc: async () => ({ thread: { turns: [{ id: "old", status: "failed", items: [{ type: "userMessage", text: `[reading-request:${id}]` }] }, { id: "new", status: "completed", items: [{ type: "userMessage", text: `[reading-request:${id}]` }, { type: "agentMessage", phase: "final_answer", text: "新结果" }] }] } }) } as unknown as Codex;
+  const runtime = new PersistentKnowledgeRuntime(f.store, config(), new Scheduler(), { worker: () => worker });
+  try { assert.equal((await runtime.read(s.id, { key: "batch:0", prompt: "读取" }, new AbortController().signal)).answer, "新结果"); assert.equal(sends, 0); }
+  finally { await runtime.close(); f.close(); }
+});
 
 test("fork直接读取完成边界，不恢复仍由阅读进程持有的源线程", async t => {
   const f = fixture([1]); const methods: string[] = [];
@@ -248,7 +296,7 @@ for (const notifyStart of [true, false]) test(`模型完成后连接丢失：${n
   } finally { await engine.close(); f.close(); }
 });
 
-test("API连接重放原始图文消息，超过预算时保存压缩检查点", async () => {
+test("API连接完整重放原始图文消息，估算容量不会提前截断", async () => {
   const f = fixture([1]); const requests: any[] = [];
   const engine = new PersistentKnowledgeRuntime(f.store, config("openai", 5000), new Scheduler(), { invoke: async (_connection, _key, input) => { requests.push(structuredClone(input.messages)); return { text: input.messages[0].text.includes("压缩") ? "压缩记忆 [依据](source:page-one)" : "已读 [依据](source:page-one)", toolCalls: [] }; } });
   try {
@@ -264,9 +312,9 @@ test("API连接重放原始图文消息，超过预算时保存压缩检查点",
     const s = f.store.get<KnowledgeReadSession>("knowledgeSession", session.id)!;
     s.turns[0].prompt = "长历史".repeat(4000); f.store.put("knowledgeSession", s);
     await engine.read(session.id, { key: "three", prompt: "第三批" }, new AbortController().signal);
-    assert.ok(requests.some(messages => messages[0].text.includes("压缩为可继续阅读")));
+    assert.ok(requests.at(-1)[0].text.includes("长历史".repeat(4000)));
     const done = f.store.get<KnowledgeReadSession>("knowledgeSession", session.id)!;
-    assert.equal(done.checkpoint?.mode, "context"); assert.equal(done.checkpoint?.compressed, true);
+    assert.equal(done.checkpoint?.mode, "context"); assert.notEqual(done.checkpoint?.compressed, true);
     assert.ok(done.turns[0].prompt.length > 10000, "原始记录仍完整保留");
   } finally { await engine.close(); f.close(); }
 });

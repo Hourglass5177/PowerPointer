@@ -1,4 +1,7 @@
 import type { Express } from "express";
+import { materialContext, saveMaterialNote } from "./material-context.ts";
+import { guidePreset } from "./guide-presets.ts";
+import { createGuideConversation } from "./guide-conversations.ts";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -12,7 +15,7 @@ import type { KnowledgeService } from "./knowledge.ts";
 import type { Lifecycle } from "./lifecycle.ts";
 import type { MindMapService, MindMapTarget } from "./mind-maps.ts";
 import { NotesService, type NoteInput } from "./notes.ts";
-import { resolveReadingSeed } from "./knowledge-sessions.ts";
+import { ancestor, type LearningContexts } from "./learning-nodes.ts";
 import {
   type Conversation,
   type SelectionRef,
@@ -24,11 +27,11 @@ const id = z.string().uuid(),
   documentId = z.string().regex(/^[a-f0-9]{64}$/);
 const rect = z.tuple([z.number().finite(), z.number().finite(), z.number().finite(), z.number().finite()]);
 export const aiSettingsSchema = z.object({
-  connectionId: z.string().max(100).optional(),
-  assistantId: z.string().max(100).optional(),
+  connectionId: z.string().optional(),
+  assistantId: z.string().optional(),
   textOnly: z.boolean().optional(),
-  model: z.string().max(100).optional(),
-  reasoningEffort: z.string().max(30).optional(),
+  model: z.string().optional(),
+  reasoningEffort: z.string().optional(),
   agentTools: z.boolean().optional(),
   webSearch: z.boolean().optional(),
 });
@@ -36,7 +39,7 @@ export const selectionSchema = z.object({
   id,
   kind: z.enum(["rectangle", "text", "answer"]),
   documentId,
-  documentName: z.string().max(300).optional(),
+  documentName: z.string().optional(),
   page: z.number().int().positive(),
   rotation: z.union([
     z.literal(0),
@@ -52,8 +55,8 @@ export const selectionSchema = z.object({
       z.number().finite(),
     ])
     .optional(),
-  text: z.string().max(12000),
-  rects: z.array(rect).max(300).optional(),
+  text: z.string(),
+  rects: z.array(rect).optional(),
   image: z
     .string()
     .regex(/^[a-f0-9-]+-\d+\.png$/)
@@ -76,6 +79,7 @@ export function powerRoutes(
     knowledge: KnowledgeService;
     mindMaps: MindMapService;
     lifecycle: Lifecycle;
+    contexts?: LearningContexts;
     resolveSettings?: (settings: AISettings, vision?: boolean) => Promise<AISettings>;
     render: (
       id: string,
@@ -89,7 +93,16 @@ export function powerRoutes(
   const { store, courses, reading, knowledge, mindMaps, lifecycle, render, notify } =
     services;
   const notes = new NotesService(store, notify);
-  const noteSchema = z.object({ id: id.optional(), courseId: id.optional(), documentId: documentId.optional(), title: z.string().max(200).optional(), text: z.string().max(200000).optional(), anchor: selectionSchema.optional(), turnId: id.optional(), originKind: z.enum(["turn", "readingTurn"]).optional() });
+  app.get("/api/material-contexts", (req, res) => {
+    const courseId = z.union([id, z.literal("")]).parse(req.query.courseId || "");
+    const ids = courseId ? courses.get(courseId).documentIds : store.all<{ id: string }>("document").map(d => d.id);
+    res.json(ids.map(documentId => materialContext(store, documentId, courseId)));
+  });
+  app.patch("/api/documents/:id/context", (req, res) => {
+    const input = z.object({ courseId: z.union([id, z.literal("")]).default(""), note: z.string() }).parse(req.body);
+    res.json(saveMaterialNote(store, documentId.parse(req.params.id), input.courseId, input.note)); notify();
+  });
+  const noteSchema = z.object({ id: id.optional(), courseId: id.optional(), documentId: documentId.optional(), title: z.string().optional(), text: z.string().optional(), anchor: selectionSchema.optional(), turnId: id.optional(), originKind: z.enum(["turn", "readingTurn"]).optional() });
   const mindMapTargetSchema = z.object({
     scope: z.enum(["course", "document"]),
     courseId: id.optional(),
@@ -103,16 +116,16 @@ export function powerRoutes(
   const mindMapNodeSchema = z.object({
     id,
     parentId: id.optional(),
-    text: z.string().trim().min(1).max(160),
-    summary: z.string().max(1200).optional(),
-    note: z.string().max(4000).optional(),
+    text: z.string().trim().min(1),
+    summary: z.string().optional(),
+    note: z.string().optional(),
     color: z.string().regex(/^#[0-9a-f]{6}$/i).optional(),
     collapsed: z.boolean().optional(),
     x: z.number().finite().min(-1000000).max(1000000).optional(),
     y: z.number().finite().min(-1000000).max(1000000).optional(),
     side: z.enum(["left", "right"]).optional(),
-    source: z.object({ documentId, documentName: z.string().max(300).optional(), page: z.number().int().positive() }).optional(),
-    link: z.string().trim().max(2000).refine(value => !value || /^https?:\/\//i.test(value), "链接必须使用 http 或 https").optional(),
+    source: z.object({ documentId, documentName: z.string().optional(), page: z.number().int().positive() }).optional(),
+    link: z.string().trim().refine(value => !value || /^https?:\/\//i.test(value), "链接必须使用 http 或 https").optional(),
   });
   const createNote = async (input: NoteInput) => {
     const anchor = input.anchor;
@@ -165,13 +178,14 @@ export function powerRoutes(
     const courseId = String(req.query.courseId || ""),
       doc = String(req.query.documentId || ""),
       query = String(req.query.q || "")
-        .slice(0, 200)
         .toLocaleLowerCase();
     res.json(
       store
         .all<Conversation>("conversation")
         .filter(
           (c) =>
+            (req.query.kind === "guide" ? c.kind === "guide" : c.kind !== "guide") &&
+            store.turnsOf(c.id).length > 0 &&
             (!courseId || c.courseId === courseId) &&
             (!doc || c.documentId === doc) &&
             (!query ||
@@ -199,8 +213,8 @@ export function powerRoutes(
   app.post("/api/courses", (req, res) => {
     const { name, documentIds } = z
       .object({
-        name: z.string().trim().min(1).max(100),
-        documentIds: z.array(documentId).max(2000).default([]),
+        name: z.string().trim().min(1),
+        documentIds: z.array(documentId).default([]),
       })
       .parse(req.body);
     res.json(courses.create(name, documentIds));
@@ -211,11 +225,12 @@ export function powerRoutes(
         req.params.id,
         z
           .object({
-            name: z.string().trim().min(1).max(100).optional(),
-            documentIds: z.array(documentId).max(2000).optional(),
-            selectedDocumentIds: z.array(documentId).max(2000).optional(),
-            groups: z.array(z.object({ id: z.string().min(1).max(100), name: z.string().trim().min(1).max(100), documentIds: z.array(documentId).max(2000) })).max(100).optional(),
-            displayNames: z.record(documentId, z.string().trim().min(1).max(200)).optional(),
+            name: z.string().trim().min(1).optional(),
+            documentIds: z.array(documentId).optional(),
+            selectedDocumentIds: z.array(documentId).optional(),
+            documentOrder: z.enum(["filename", "manual"]).optional(),
+            groups: z.array(z.object({ id: z.string().min(1), name: z.string().trim().min(1), documentIds: z.array(documentId) })).optional(),
+            displayNames: z.record(documentId, z.string().trim().min(1)).optional(),
             readingPosition: z.object({ documentId, page: z.number().int().positive(), updatedAt: z.string().optional().default("") }).optional(),
           })
           .parse(req.body),
@@ -277,30 +292,31 @@ export function powerRoutes(
   app.post("/api/courses/:id/sync", async (req, res) => {
     const b = z
       .object({
-        scanId: z.string().min(1).max(100),
-        paths: z.array(z.string().max(2000)).max(2000),
+        scanId: z.string().min(1),
+        paths: z.array(z.string()),
       })
       .parse(req.body);
     res.json(await courses.sync(req.params.id, b.scanId, b.paths));
   });
   app.post("/api/courses/:id/conversations", (req, res) => {
+    if (req.body?.kind === "guide") {
+      const input = z.object({ kind: z.literal("guide"), reuse: z.boolean().optional(), revisionId: id.optional() }).parse(req.body);
+      const course = courses.get(req.params.id);
+      const existing = input.reuse && store.all<Conversation>("conversation").filter(c => c.kind === "guide" && c.courseId === course.id && !c.archived).sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
+      if (existing) { res.json(existing); return; }
+      const revisionId = input.revisionId || course.knowledgeRevisionId;
+      const revision = revisionId ? knowledge.get(revisionId) : undefined;
+      if (revision && revision.courseId !== course.id) throw Error("总览不属于当前课程");
+      if (!revision?.summary) { res.status(409).json({ error: "发送第一条消息后会自动建立会话，请刷新页面后发送。" }); return; }
+      res.json(createGuideConversation(store, course, revision)); notify(); return;
+    }
     const c = courses.get(req.params.id),
       d =
         z.object({ documentId: documentId.optional() }).parse(req.body || {})
           .documentId || c.selectedDocumentIds[0];
     if (!d || !c.documentIds.includes(d) || !store.document(d))
       throw Error("请先选择课程课件");
-    res.json(
-      store.put<Conversation>("conversation", {
-        id: randomUUID(),
-        documentId: d,
-        documentName: store.document(d)?.name,
-        courseId: c.id,
-        title: "新会话",
-        readingSeed: resolveReadingSeed(store, c.id, d),
-        createdAt: new Date().toISOString(),
-      }),
-    );
+    res.status(409).json({ error: "发送第一条消息后会自动建立会话，请刷新页面后发送。" });
   });
   app.get("/api/courses/:id/knowledge", (req, res) =>
     res.json(knowledge.list(req.params.id)),
@@ -311,9 +327,25 @@ export function powerRoutes(
     res.json(session);
   });
   app.post("/api/courses/:id/knowledge", async (req, res) => {
-    const body = aiSettingsSchema.extend({ documentIds: z.array(documentId).min(1).max(2000).optional(), overviewOnly: z.boolean().optional(), force: z.boolean().optional() }).parse(req.body || {});
-    const settings = services.resolveSettings ? await services.resolveSettings(aiSettingsSchema.parse(body)) : aiSettingsSchema.parse(body);
+    const body = aiSettingsSchema.extend({ presetId: z.string().optional(), kind: z.enum(["guide", "legacy"]).default("guide"), documentIds: z.array(documentId).min(1).optional(), overviewOnly: z.boolean().optional(), force: z.boolean().optional(), learnerRequest: z.string().optional(), conversationId: id.optional(), requestId: id.optional() }).parse(req.body || {});
+    const preset = body.kind === "guide" ? guidePreset(store, body.presetId) : undefined;
+    const input = { ...preset?.settings, ...aiSettingsSchema.parse(body), ...(preset ? { textOnly: preset.images === "text" } : {}) };
+    const settings = services.resolveSettings ? await services.resolveSettings(input, !input.textOnly) : input;
     res.json(knowledge.start(req.params.id, settings, body));
+  });
+  app.post("/api/knowledge/:id/adopt", (req, res) => {
+    const body = z.object({ expectedRevisionId: id.optional() }).parse(req.body || {});
+    res.json(knowledge.adopt(req.params.id, body.expectedRevisionId));
+  });
+  app.post("/api/learning/background", (req, res) => {
+    if (!services.contexts) throw Error("课件背景服务不可用");
+    const body = z.object({ turnId: id, kind: z.enum(["turn", "readingTurn"]), text: z.string().trim().min(1) }).parse(req.body);
+    const turn = store.get<Turn>(body.kind, body.turnId);
+    if (!turn || turn.state !== "completed") throw Error("请选择已完成的回答");
+    const seed = body.kind === "turn" ? store.conversation(turn.conversationId)?.readingSeed : reading.get(turn.readingSessionId!).readingSeed;
+    if (!seed || !ancestor(store, seed, "document")) throw Error("这段历史没有新版课件背景，请从新对话开始");
+    const sources = [...turn.snapshot.sources, ...(turn.toolSources || [])];
+    res.json(services.contexts.promote(seed, turn.snapshot.documentId, body.text, sources));
   });
   app.get("/api/mind-maps", (req, res) => {
     const target = mindMapTargetSchema.parse({
@@ -325,8 +357,8 @@ export function powerRoutes(
   });
   app.post("/api/mind-maps", (req, res) => {
     const body = mindMapTargetSchema.safeExtend({
-      title: z.string().trim().min(1).max(200).optional(),
-      imported: z.object({ rootId: id, nodes: z.array(mindMapNodeSchema).min(1).max(300), layout: z.enum(["tree", "free"]), theme: z.enum(["paper", "colorful", "mono"]) }).optional(),
+      title: z.string().trim().min(1).optional(),
+      imported: z.object({ rootId: id, nodes: z.array(mindMapNodeSchema).min(1), layout: z.enum(["tree", "free"]), theme: z.enum(["paper", "colorful", "mono"]) }).optional(),
     }).parse(req.body);
     res.json(store.transaction(() => {
       const created = mindMaps.create(body, body.title);
@@ -337,8 +369,8 @@ export function powerRoutes(
     const body = z.object({
       expectedVersion: z.number().int().positive(),
       rootId: id.optional(),
-      title: z.string().trim().min(1).max(200).optional(),
-      nodes: z.array(mindMapNodeSchema).min(1).max(300).optional(),
+      title: z.string().trim().min(1).optional(),
+      nodes: z.array(mindMapNodeSchema).min(1).optional(),
       layout: z.enum(["tree", "free"]).optional(),
       theme: z.enum(["paper", "colorful", "mono"]).optional(),
     }).parse(req.body);
@@ -352,7 +384,7 @@ export function powerRoutes(
     const body = mindMapTargetSchema.safeExtend({
       mapId: id.optional(),
       expectedVersion: z.number().int().positive().optional(),
-      focus: z.string().trim().max(500).optional(),
+      focus: z.string().trim().optional(),
     }).and(aiSettingsSchema).parse(req.body || {});
     const controller = new AbortController();
     res.on("close", () => { if (!res.writableEnded) controller.abort(); });
@@ -392,24 +424,27 @@ export function powerRoutes(
   });
   app.get("/api/notes", (req, res) => res.json(notes.list({ courseId: req.query.courseId ? String(req.query.courseId) : undefined, documentId: req.query.documentId ? String(req.query.documentId) : undefined, q: String(req.query.q || ""), deleted: req.query.deleted === "true" })));
   app.post("/api/notes", async (req, res) => res.json(await createNote(noteSchema.parse(req.body))));
-  app.patch("/api/notes/:id", (req, res) => res.json(notes.edit(req.params.id, z.object({ title: z.string().max(200).optional(), text: z.string().max(200000).optional(), version: z.number().int().positive() }).parse(req.body))));
+  app.patch("/api/notes/:id", (req, res) => res.json(notes.edit(req.params.id, z.object({ title: z.string().optional(), text: z.string().optional(), version: z.number().int().positive() }).parse(req.body))));
   app.post("/api/notes/:id/restore", (req, res) => res.json(notes.restore(req.params.id)));
   app.delete("/api/notes/:id", (req, res) => {
     res.json(notes.remove(req.params.id));
   });
   app.post("/api/selections", async (req, res) => {
-    const { selection, conversationId } = z
-        .object({ selection: selectionSchema, conversationId: id })
+    const { selection, conversationId, courseId } = z
+        .object({ selection: selectionSchema, conversationId: id.optional(), courseId: id.optional() })
         .parse(req.body),
       doc = store.document(selection.documentId),
-      conv = store.conversation(conversationId);
-    if (!doc || !conv) throw Error("来源课件或会话不存在");
-    const previous = store.get<SelectionRef & { conversationId: string }>(
+      conv = conversationId ? store.conversation(conversationId) : undefined;
+    if (!doc || (conversationId && !conv)) throw Error("来源课件或会话不存在");
+    const ownerCourse = conv?.courseId || courseId;
+    if (ownerCourse && !courses.get(ownerCourse).selectedDocumentIds.includes(doc.id)) throw Error("请先在课程来源中选中这份课件");
+    if (conv && !ownerCourse && conv.documentId !== doc.id) throw Error("引用与会话课件不匹配");
+    const previous = store.get<SelectionRef & { conversationId?: string; courseId?: string }>(
       "selection",
       selection.id,
     );
     if (previous) {
-      if (previous.conversationId !== conversationId)
+      if (previous.conversationId !== conversationId || previous.courseId !== ownerCourse)
         throw Error("引用属于其他会话");
       res.json(previous);
       return;
@@ -420,7 +455,7 @@ export function powerRoutes(
       path.join(store.dir, "attachments", image),
       await render(doc.id, selection.page, selection.rotation, selection.rect),
     );
-    if (!store.document(doc.id) || !store.conversation(conversationId)) {
+    if (!store.document(doc.id) || (conversationId && !store.conversation(conversationId))) {
       lifecycle.collect();
       throw Error("来源或会话已删除");
     }
@@ -429,6 +464,7 @@ export function powerRoutes(
       documentName: doc.name,
       image,
       conversationId,
+      courseId: ownerCourse,
     });
     res.json(saved);
   });
@@ -461,7 +497,7 @@ export function powerRoutes(
         req.params.id,
         z
           .object({
-            draft: z.string().max(6000).optional(),
+            draft: z.string().optional(),
             settings: aiSettingsSchema.optional(),
             layout: layoutSchema.optional(),
           })
@@ -471,7 +507,7 @@ export function powerRoutes(
   );
   app.post("/api/reading/:id/turns", (req, res) => {
     const b = z
-      .object({ question: z.string().trim().min(1).max(6000), requestId: id })
+      .object({ question: z.string().trim().min(1), requestId: id })
       .parse(req.body);
     res.json(reading.ask(req.params.id, b.question, b.requestId));
   });

@@ -199,7 +199,6 @@ export function ChatHeader({
                       <input
                         aria-label="新的会话名称"
                         autoFocus
-                        maxLength={100}
                         value={name}
                         onChange={(e) => setName(e.target.value)}
                       />

@@ -1,21 +1,24 @@
+import { applicationPolicy } from "./ai-policy.ts";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { readFile, writeFile, copyFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { unzipSync, strFromU8 } from "fflate";
+import { Unzip, UnzipInflate } from "fflate";
 import * as CFB from "cfb";
 import { Store } from "./store.ts";
 import { openPdf } from "./pdf.ts";
 import type { Document, ImportJob, ImportEngine } from "../shared/types.ts";
+import { documentFormatLabel, supportedDocument, textFormat, presentationFormat } from "../shared/formats.ts";
+import { collectTextAssets, decodeDocument, documentBrowser, documentInputHash, renderTextDocument, saveTextAssets, textRenderVersion } from "./text-documents.tsx";
 
 export function fileFormat(bytes: Buffer, name: string): ImportJob["format"] {
   const ext = path.extname(name).toLowerCase();
+  if (!supportedDocument(name)) throw Error(`请选择 ${documentFormatLabel} 文件`);
+  if (textFormat(ext.slice(1))) { decodeDocument(bytes); return ext.slice(1) as ImportJob["format"]; }
   if (ext === ".pdf" && bytes.subarray(0, 1024).includes(Buffer.from("%PDF-")))
     return "pdf";
-  if (![".ppt", ".pptx"].includes(ext))
-    throw Error("请选择 PDF、PPT 或 PPTX 文件");
   if (bytes.subarray(0, 8).equals(Buffer.from("d0cf11e0a1b11ae1", "hex"))) {
     let cfb;
     try {
@@ -44,37 +47,41 @@ export function fileFormat(bytes: Buffer, name: string): ImportJob["format"] {
       cfb.FileIndex.some((x) => x.name === "PowerPoint Document")
     )
       return "ppt";
+    if (ext === ".doc" && cfb.FileIndex.some(x => x.name === "WordDocument")) return "doc";
   }
   if (
-    ext === ".pptx" &&
+    [".pptx", ".docx"].includes(ext) &&
     bytes.subarray(0, 4).equals(Buffer.from("504b0304", "hex"))
   ) {
     try {
-      let total = 0;
-      const entries = unzipSync(bytes, {
-        filter: (e) => {
-          // Only these XML entries are inflated for format detection. Large media
-          // entries are skipped and must not impose a limit on the course file.
-          if (!["[Content_Types].xml", "ppt/presentation.xml"].includes(e.name))
-            return false;
-          total += e.originalSize;
-          if (total > 512 * 1024 * 1024 || e.originalSize > 100 * 1024 * 1024)
-            throw Error("文件解压体积过大");
-          return true;
-        },
+      let contentType = "", presentation = false, word = false, zipError: Error | undefined;
+      const decoder = new TextDecoder();
+      const archive = new Unzip(entry => {
+        if (entry.name === "ppt/presentation.xml") presentation = true;
+        if (entry.name === "word/document.xml") word = true;
+        if (entry.name !== "[Content_Types].xml") return;
+        // Detect format incrementally. Media and document XML need not be inflated.
+        entry.ondata = (error, chunk, final) => {
+          if (error) { zipError = error; return; }
+          const decoded = decoder.decode(chunk, { stream: !final });
+          contentType += decoded;
+          if (contentType.includes("presentationml.presentation.main+xml")) presentationType = true;
+          if (contentType.includes("wordprocessingml.document.main+xml")) wordType = true;
+          contentType = contentType.slice(-64);
+        };
+        entry.start();
       });
-      if (
-        entries["ppt/presentation.xml"] &&
-        strFromU8(entries["[Content_Types].xml"] || new Uint8Array()).includes(
-          "presentationml.presentation.main+xml",
-        )
-      )
-        return "pptx";
+      let presentationType = false, wordType = false;
+      archive.register(UnzipInflate);
+      for (let offset = 0; offset < bytes.length; offset += 65536) archive.push(bytes.subarray(offset, offset + 65536), offset + 65536 >= bytes.length);
+      if (zipError) throw zipError;
+      if (ext === ".pptx" && presentation && presentationType) return "pptx";
+      if (ext === ".docx" && word && wordType) return "docx";
     } catch (e) {
       throw Error(`演示文稿已损坏或无法读取：${(e as Error).message}`);
     }
   }
-  throw Error("文件内容与扩展名不符，或演示文稿已损坏");
+  throw Error("文件内容与扩展名不符，或文档已损坏");
 }
 
 const script = fileURLToPath(new URL("./office.ps1", import.meta.url));
@@ -113,10 +120,10 @@ function processRun(
     };
     signal?.addEventListener("abort", abort, { once: true });
     child.stdout.on("data", (b) => {
-      out = (out + b).slice(-12000);
+      out += b.toString();
     });
     child.stderr.on("data", (b) => {
-      err = (err + b).slice(-12000);
+      err += b.toString();
     });
     child.on("error", reject);
     child.on("close", (code) => {
@@ -131,8 +138,9 @@ function processRun(
   });
 }
 
-export async function officeCapabilities() {
+export async function officeCapabilities(): Promise<{ powerpoint: boolean; libreoffice: boolean; libreofficePath: string; word?: boolean; browser?: boolean }> {
   let powerpoint = "",
+    word = "",
     libreoffice = "";
   if (process.platform === "win32") {
     try {
@@ -154,6 +162,11 @@ export async function officeCapabilities() {
       break;
     }
   for (const p of [
+    process.env.LECTURE_WORD_PATH,
+    "C:/Program Files/Microsoft Office/Root/Office16/WINWORD.EXE",
+    "C:/Program Files (x86)/Microsoft Office/Root/Office16/WINWORD.EXE",
+  ]) if (p && existsSync(p)) { word = p; break; }
+  for (const p of [
     process.env.LECTURE_LIBREOFFICE_PATH,
     "C:/Program Files/LibreOffice/program/soffice.com",
     "C:/Program Files (x86)/LibreOffice/program/soffice.com",
@@ -164,6 +177,8 @@ export async function officeCapabilities() {
     }
   return {
     powerpoint: !!powerpoint && existsSync(powerpoint),
+    word: !!word,
+    browser: !!documentBrowser(),
     libreoffice: !!libreoffice,
     libreofficePath: libreoffice,
   };
@@ -175,7 +190,8 @@ export async function convertOffice(
   engine: ImportEngine,
   signal: AbortSignal,
 ): Promise<number | undefined> {
-  if (engine === "powerpoint") {
+  if (engine === "browser") { await renderTextDocument(input, output, signal); return undefined; }
+  if (engine === "powerpoint" || engine === "word") {
     const cancellationFile = path.join(
       path.dirname(output),
       "powerpoint.cancel",
@@ -189,7 +205,7 @@ export async function convertOffice(
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        script,
+        engine === "word" ? fileURLToPath(new URL("./word.ps1", import.meta.url)) : script,
         "-InputFile",
         input,
         "-OutputFile",
@@ -221,7 +237,7 @@ export async function convertOffice(
       "--headless",
       "--norestore",
       "--convert-to",
-      'pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}',
+      presentationFormat(path.extname(input).slice(1)) ? 'pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}' : 'pdf:writer_pdf_Export',
       "--outdir",
       path.dirname(output),
       input,
@@ -246,7 +262,7 @@ export class ImportManager {
     private onDocument: (doc: Document) => void,
     private convert: Converter = convertOffice,
     private capabilities = officeCapabilities,
-    private timeout = 180000,
+    private timeout?: number,
   ) {
     for (const folder of ["originals", "imports", "pdfs"])
       mkdirSync(path.join(store.dir, folder), { recursive: true });
@@ -265,14 +281,16 @@ export class ImportManager {
   private save(job: ImportJob) {
     return this.store.put("import", job);
   }
-  async create(bytes: Buffer, name: string) {
-    const format = fileFormat(bytes, name),
-      hash = createHash("sha256").update(bytes).digest("hex");
+  async create(bytes: Buffer, name: string, source?: { file: string; root: string }) {
+    const format = fileFormat(bytes, name);
+    const assets = textFormat(format) ? await collectTextAssets(bytes, format, source) : undefined;
+    const hash = documentInputHash(bytes, assets, format);
     let existing = this.store.document(hash);
     const pending = this.list().find(
       (j) => j.hash === hash && ["queued", "processing"].includes(j.state),
     );
     if (pending) return pending;
+    if (assets) await saveTextAssets(this.store.dir, hash, assets);
     await writeFile(
       path.join(this.store.dir, "originals", `${hash}.${format}`),
       bytes,
@@ -290,6 +308,7 @@ export class ImportManager {
       format,
       state: existing ? "completed" : "queued",
       documentId: existing?.id,
+      notices: assets?.notices,
       createdAt: new Date().toISOString(),
     };
     this.save(job);
@@ -308,6 +327,7 @@ export class ImportManager {
     const job = this.get(id);
     if (!["failed", "cancelled"].includes(job.state))
       throw Error("任务当前不可重试");
+    if (engine && !(textFormat(job.format) ? engine === "browser" : presentationFormat(job.format) ? ["powerpoint", "libreoffice"].includes(engine) : ["word", "libreoffice"].includes(engine))) throw Error("转换引擎与文件格式不匹配");
     this.save({
       ...job,
       state: "queued",
@@ -330,10 +350,8 @@ export class ImportManager {
     if (this.closed || job.state !== "queued") return;
     const controller = new AbortController();
     this.running.set(id, controller);
-    const timer = setTimeout(
-      () => controller.abort(Error("转换超时（180 秒），请重试或使用兼容引擎")),
-      this.timeout,
-    );
+    const timeout = this.timeout ?? applicationPolicy(this.store).importTimeoutMs;
+    const timer = timeout ? setTimeout(() => controller.abort(Error("已达到你设置的导入等待时间，请调整设置后重试")), timeout) : undefined;
     const temporary = path.join(this.store.dir, "imports", id);
     if (
       !path
@@ -351,14 +369,14 @@ export class ImportManager {
         job.format === "pdf"
           ? "pdf"
           : job.engine ||
-            (engines.powerpoint
+            (textFormat(job.format) ? "browser" : !presentationFormat(job.format) && engines.word ? "word" : presentationFormat(job.format) && engines.powerpoint
               ? "powerpoint"
               : engines.libreoffice
                 ? "libreoffice"
                 : undefined);
       if (!engine || (engine !== "pdf" && !engines[engine]))
         throw Error(
-          "未找到可用的本地转换程序，请安装 PowerPoint 或 LibreOffice 后重试",
+          "未找到可用的本地转换程序：演示文稿需要 PowerPoint 或 LibreOffice，Word 文档需要 Word 或 LibreOffice，文本需要 Edge 或 Chrome",
         );
       job = this.save({ ...job, engine, state: "processing" });
       const input = path.join(
@@ -401,6 +419,8 @@ export class ImportManager {
         fitMode: "page",
         sourceFormat: job.format,
         importEngine: engine,
+        importNotices: job.notices,
+        renderVersion: textFormat(job.format) ? textRenderVersion : undefined,
         createdAt: new Date().toISOString(),
       };
       this.store.put("document", doc);
@@ -416,7 +436,7 @@ export class ImportManager {
         this.save({
           ...this.get(id),
           state: "failed",
-          error: error.slice(0, 700),
+          error: error,
         });
       }
     } finally {

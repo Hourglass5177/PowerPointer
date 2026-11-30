@@ -11,6 +11,9 @@ import { autoTitle } from "../shared/chat.ts";
 import type { Store } from "./store.ts";
 import type { Codex } from "./codex.ts";
 import { captureKnowledge, captureNotes } from "./learning-context.ts";
+import { courseRoot, discussionCheckpoint } from "./learning-nodes.ts";
+import { LEARNING_CONTEXT_VERSION } from "./learning-background.ts";
+import { conversationGuide } from "./guide-conversations.ts";
 
 type RequestRecord = {
   id: string;
@@ -61,7 +64,7 @@ export class ChatService {
     const query = q.trim().toLocaleLowerCase();
     return this.store
       .all<Conversation>("conversation")
-      .filter((c) => c.documentId === documentId && !c.courseId)
+      .filter((c) => c.documentId === documentId && !c.courseId && this.turns(c.id).length > 0)
       .map((c) => {
         const match = query
           ? this.turns(c.id).find((t) =>
@@ -142,17 +145,25 @@ export class ChatService {
     const sig = this.signature({ question, snapshot });
     const prior = this.existing(requestId, sig);
     if (prior) return prior;
-    const c = this.conversation(snapshot.conversationId),
-      d = this.store.document(snapshot.documentId);
+    if (!question.trim()) throw Error("请输入问题");
+    const d = this.store.document(snapshot.documentId);
+    const c: Conversation = snapshot.conversationId ? this.conversation(snapshot.conversationId) : {
+      id: randomUUID(), documentId: snapshot.documentId, documentName: d?.name,
+      courseId: snapshot.courseId, title: "新会话", createdAt: new Date().toISOString(),
+    };
     const course = c.courseId
       ? this.store.get<Course>("course", c.courseId)
       : undefined;
+    if (c.courseId && !course) throw Error("课程不存在");
+    if (course && !course.documentIds.includes(snapshot.documentId)) throw Error("会话和课件不匹配");
     if (!d || (c.documentId !== d.id && !course?.documentIds.includes(d.id)))
       throw Error("会话和课件不匹配");
     if (course && !course.selectedDocumentIds.includes(d.id))
       throw Error("请在课程来源中选中当前课件再发送");
+    const guide = c.kind === "guide" ? conversationGuide(this.store, c) : undefined;
     snapshot = {
       ...snapshot,
+      conversationId: c.id,
       courseId: c.courseId,
       documentIds: course ? [...course.selectedDocumentIds] : [d.id],
       knowledgeRevisionId: !course?.knowledgeStale
@@ -162,6 +173,10 @@ export class ChatService {
       knowledgeSnapshot: captureKnowledge(this.store, c.courseId, course?.selectedDocumentIds || [d.id]),
       noteSnapshot: captureNotes(this.store, c.courseId, course?.selectedDocumentIds || [d.id]),
     };
+    if (c.kind === "guide") {
+      snapshot = { ...snapshot, scope: "full", page: 1, rotation: 0, selectedText: "", rect: undefined, extraPages: [], selections: [], knowledgeRevisionId: guide?.id,
+        knowledgeSnapshot: guide ? { kind: "guide", capturedAt: new Date().toISOString(), summary: guide.summary, chapters: [], sources: (guide.frameworkSources || []).filter(s => snapshot.documentIds?.includes(s.documentId) && !s.deleted), completed: guide.checkpoint?.completed || 0, total: guide.total } : undefined };
+    }
     for (const s of snapshot.selections || [])
       if (
         !snapshot.documentIds?.includes(s.documentId) ||
@@ -189,6 +204,7 @@ export class ChatService {
       requestId,
     };
     this.transaction(() => {
+      if (!this.store.conversation(c.id)) c.readingSeed = courseRoot(this.store, c.courseId, d.id);
       const title =
         !c.titleEdited && !this.turns(c.id).length
           ? autoTitle(question)
@@ -253,6 +269,9 @@ export class ChatService {
       if (portable) {
         // Local prefix copies below are the exact branch boundary across providers.
         seedContextId = parent.seedContextId;
+      } else if (previous && parent.contextVersion !== LEARNING_CONTEXT_VERSION) {
+        // Rebuild old branches from visible messages, excluding generator history.
+        seedContextId = parent.seedContextId;
       } else if (previous) {
         if (
           !parent.threadId ||
@@ -291,7 +310,7 @@ export class ChatService {
       const now = new Date().toISOString(),
         conversationId = randomUUID();
       const child: Conversation = {
-        readingSeed: structuredClone(parent.readingSeed),
+        readingSeed: discussionCheckpoint(this.store, parent, prefix, "conversation") || structuredClone(parent.readingSeed),
         id: conversationId,
         documentId: parent.documentId,
         courseId: parent.courseId,
@@ -302,6 +321,7 @@ export class ChatService {
         model: parent.model,
         connectionId: options?.connectionId || parent.connectionId || "codex",
         threadId,
+        contextVersion: threadId ? parent.contextVersion : undefined,
         parentConversationId: parent.id,
         branchTurnId: id,
         createdAt: now,

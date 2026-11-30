@@ -16,6 +16,28 @@ export function citedSources(answer: string, sources: Map<string, Source>) {
     .map((id) => sources.get(id))
     .filter((s): s is Source => !!s);
 }
+export function groupSources(sources: Source[]) {
+  const documents = new Map<string, Map<number, Source>>();
+  for (const source of sources) {
+    let pages = documents.get(source.documentId);
+    if (!pages) documents.set(source.documentId, (pages = new Map()));
+    const previous = pages.get(source.page);
+    if (!previous || (previous.deleted && !source.deleted)) pages.set(source.page, source);
+  }
+  return [...documents].map(([documentId, pages]) => {
+    const sorted = [...pages.values()].sort((a, b) => a.page - b.page);
+    const ranges: string[] = [];
+    let start = sorted[0].page, end = start;
+    const append = () => ranges.push(start === end ? String(start) : `${start}~${end}`);
+    for (const source of sorted.slice(1)) {
+      if (source.page === end + 1) end = source.page;
+      else { append(); start = end = source.page; }
+    }
+    append();
+    return { documentId, documentName: sorted.find(s => s.documentName)?.documentName,
+      sources: sorted, pages: `P${ranges.join(", ")}`, deleted: sorted.every(s => s.deleted) };
+  });
+}
 export function portableAnswer(
   answer: string,
   sources: Map<string, Source>,

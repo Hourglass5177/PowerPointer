@@ -1,3 +1,4 @@
+import { memo, useRef, useCallback } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -5,7 +6,7 @@ import rehypeKatex from "rehype-katex";
 import { answerMarkdown } from "../shared/markdown.ts";
 import type { Source, Rect } from "../shared/types.ts";
 import { Citation } from "./chat/Citation.tsx";
-export function RichAnswer({
+function AnswerBody({
   text,
   sources = new Map(),
   navigate,
@@ -34,7 +35,7 @@ export function RichAnswer({
               {children} ↗
             </a>
           ) : (
-            <span>{children}</span>
+            <span className={href?.startsWith("source:") ? "citation-unavailable" : undefined} title={href?.startsWith("source:") ? "来源记录不可用，无法核实此引用" : undefined}>{children}</span>
           );
         },
         img: () => null,
@@ -43,4 +44,11 @@ export function RichAnswer({
       {answerMarkdown(text)}
     </Markdown>
   );
+}
+
+const MemoAnswer = memo(AnswerBody);
+export function RichAnswer(props: Parameters<typeof AnswerBody>[0]) {
+  const nav = useRef(props.navigate); nav.current = props.navigate;
+  const navigate = useCallback< typeof props.navigate >((...args) => nav.current(...args), []);
+  return <MemoAnswer {...props} navigate={navigate} />;
 }

@@ -3,7 +3,55 @@ import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 import { answerMarkdown, plainPreview } from "../shared/markdown.ts";
+
+function renderMath(text: string) {
+  return renderToStaticMarkup(createElement(Markdown, {
+    children: answerMarkdown(text),
+    remarkPlugins: [remarkGfm, remarkMath],
+    rehypePlugins: [rehypeKatex],
+  }));
+}
+
+test("栈底美元符号不会截断公式或吞掉后续正文", () => {
+  const input = String.raw`因此栈由 \(Ay\$\) 变为 \(\sigma_i\cdots\sigma_j Bzy\$\)，剩余输入仍从 \(\sigma_i\) 开始。本步只把待处理的 \(A\) 展开。`;
+  const html = renderMath(input);
+  assert.doesNotMatch(html, /katex-error/);
+  assert.equal((html.match(/class="katex"/g) || []).length, 4);
+  assert.match(html, /<\/span> 变为 <span class="katex">/);
+  assert.match(html, /<\/span>，剩余输入仍从 <span class="katex">/);
+  assert.match(html, /<\/span> 展开。<\/p>/);
+  assert.equal((html.match(/<mtext>\$<\/mtext>/g) || []).length, 2);
+});
+
+test("不同公式定界符保留美元符号、换行和后续中文粗体", () => {
+  for (const input of [
+    String.raw`\(\$\)`,
+    String.raw`$Ay\$$`,
+    String.raw`$\$10+\$20$`,
+    String.raw`表达式 $$Ay\$$$`,
+    "\\[\n\\begin{aligned}A&=\\$\\\\ B&=2\\end{aligned}\n\\]",
+    "$$\nA\\$\n$$",
+  ]) {
+    const html = renderMath(input + "\n\n**注意：**保留正文。");
+    assert.doesNotMatch(html, /katex-error/);
+    assert.equal((html.match(/class="katex"/g) || []).length, 1, input);
+    assert.match(html, /<strong>注意：<\/strong>/);
+    assert.match(html, /<mtext>\$<\/mtext>/);
+  }
+});
+
+test("公式修复不改写代码、普通转义美元或未闭合的流式片段", () => {
+  const code = "```tex\n\\(Ay\\$\\)\n$Ay\\$$\n```\n`\\(Ay\\$\\)`";
+  assert.equal(answerMarkdown(code), code);
+  assert.equal(answerMarkdown("\\(\\text{`price`}\\)"), "$\\text{`price`}$");
+  assert.equal(answerMarkdown(String.raw`价格 \$10 和 \$20。`), String.raw`价格 \$10 和 \$20。`);
+  assert.equal(answerMarkdown(String.raw`栈为 \(Ay\$`), String.raw`栈为 \(Ay\$`);
+  assert.match(renderMath(String.raw`栈为 \(Ay\$\)`), /class="katex"/);
+});
 
 test("真实中文回答中的引号和冒号粗体可渲染，代码及公式保留", () => {
   const input =

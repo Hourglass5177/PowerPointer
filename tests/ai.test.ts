@@ -152,7 +152,7 @@ test("仅明确的上下文超限错误允许缩小读取批次，普通400错�
   const remote = await server((_body, _req, res) => { res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { code: oversized ? "context_length_exceeded" : "invalid_request", message: "private provider detail" } })); });
   const input = { model: "fixture", system: "system", messages: [{ role: "user" as const, text: "read" }], signal: new AbortController().signal };
   try {
-    await assert.rejects(invokeProvider(connection(remote.url), "", input), /input too large/);
+    await assert.rejects(invokeProvider(connection(remote.url), "", input), /最小资料片段/);
     oversized = false;
     await assert.rejects(invokeProvider(connection(remote.url), "", input), e => /HTTP 400/.test(String(e)) && !/input too large|private provider detail/.test(String(e)));
   } finally { await remote.close(); }
@@ -189,11 +189,11 @@ test("原生协议：四种接口保留图像、工具调用、用量与服务�
     });
     try {
       let streamed = "";
-      const result = await invokeProvider(connection(s.url, protocol), "fixture-key", { model: "fixture", system: "系统", messages: [{ role: "user", text: "读图" }], images: [image], tools: [{ name: "read", description: "read", inputSchema: { type: "object", properties: { page: { type: "integer" } } } }], signal: new AbortController().signal, onText: text => streamed = text });
+      const result = await invokeProvider(connection(s.url, protocol), "fixture-key", { model: "fixture", capacity: { outputTokens: 10001, source: "service" }, system: "系统", messages: [{ role: "user", text: "读图" }], images: [image], tools: [{ name: "read", description: "read", inputSchema: { type: "object", properties: { page: { type: "integer" } } } }], signal: new AbortController().signal, onText: text => streamed = text });
       assert.equal(result.text, "中文"); assert.equal(streamed, "中文"); assert.equal(result.toolCalls[0].name, "read"); assert.deepEqual(result.toolCalls[0].arguments, { page: 2 }); assert.equal(result.usage?.total, 17);
       const request = s.requests[0]; assert.ok(JSON.stringify(request.body).includes("YQ==")); assert.ok(JSON.stringify(request.body).includes("read"));
       if (protocol === "compatible" || protocol === "openai") assert.equal(request.headers.authorization, "Bearer fixture-key");
-      if (protocol === "anthropic") { assert.equal(request.headers["x-api-key"], "fixture-key"); assert.equal(request.body.max_tokens, 8192); }
+      if (protocol === "anthropic") { assert.equal(request.headers["x-api-key"], "fixture-key"); assert.equal(request.body.max_tokens, 10001); }
       if (protocol === "gemini") { assert.equal(request.headers["x-goog-api-key"], "fixture-key"); assert.equal(result.toolCalls[0].thoughtSignature, "opaque-signature"); }
       assert.ok(!request.path.includes("fixture-key"));
     } finally { await s.close(); }
@@ -205,9 +205,9 @@ test("事件流处理跨字节中文、截断失败、限流凭据隐藏与取�
   const stream = new ReadableStream<Uint8Array>({ start(c) { for (let i = 0; i < encoded.length; i += 2) c.enqueue(encoded.subarray(i, i + 2)); c.close(); } });
   const parsed = []; for await (const event of sse(new Response(stream))) parsed.push(event); assert.deepEqual(parsed, [{ text: "中文" }]);
   const truncated = await server((_b, _q, res) => events(res, [{ choices: [{ delta: { content: "部分回答" } }] }]));
-  try { await assert.rejects(() => invokeProvider(connection(truncated.url), "", { model: "fixture", system: "", messages: [{ role: "user", text: "问" }], signal: new AbortController().signal }), /提前断开/); assert.equal(truncated.requests.length, 1); } finally { await truncated.close(); }
+  try { await assert.rejects(() => invokeProvider(connection(truncated.url), "", { model: "fixture", system: "", messages: [{ role: "user", text: "问" }], signal: new AbortController().signal }), /输出后断开/); assert.equal(truncated.requests.length, 1); } finally { await truncated.close(); }
   const limited = await server((_b, _q, res) => { res.writeHead(429).end('credential=fixture-secret'); });
-  try { await assert.rejects(() => invokeProvider(connection(limited.url), "fixture-secret", { model: "fixture", system: "", messages: [], signal: new AbortController().signal }), error => /429/.test(String(error)) && !String(error).includes("fixture-secret")); } finally { await limited.close(); }
+  try { await assert.rejects(() => invokeProvider(connection(limited.url), "fixture-secret", { model: "fixture", policy: { maxRetries: 0 }, system: "", messages: [], signal: new AbortController().signal }), error => /请求过于频繁|429/.test(String(error)) && !String(error).includes("fixture-secret")); } finally { await limited.close(); }
   let ready!: () => void; const arrived = new Promise<void>(resolve => ready = resolve);
   const slow = await server((_b, _q, res) => { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.flushHeaders(); ready(); });
   try { const c = new AbortController(); const promise = invokeProvider(connection(slow.url), "", { model: "fixture", system: "", messages: [], signal: c.signal }); await arrived; c.abort(); await assert.rejects(promise); assert.equal(slow.requests.length, 1); } finally { await slow.close(); }
@@ -221,7 +221,7 @@ test("原生多轮保留推理签名、独立图像与并行工具结果，不�
       else events(res, [{ candidates: [{ content: { parts: [{ functionCall: { name: "read", args: {} }, thoughtSignature: "opaque" }] }, finishReason: "STOP" }] }]);
     });
     try {
-      const req = { model: "fixture", system: "", effort: "high", messages: [{ role: "user" as const, text: "first", images: ["data:image/png;base64,YQ=="] }], signal: new AbortController().signal };
+      const req = { model: "fixture", capacity: { outputTokens: 10001 }, system: "", effort: "high", messages: [{ role: "user" as const, text: "first", images: ["data:image/png;base64,YQ=="] }], signal: new AbortController().signal };
       const first = await invokeProvider(connection(s.url, protocol), "", req);
       const second = await invokeProvider(connection(s.url, protocol), "", { ...req, messages: [...req.messages, { role: "assistant", text: first.text, toolCalls: first.toolCalls, providerData: first.providerData }, { role: "tool", text: "one", toolCallId: first.toolCalls[0].id }, { role: "user", text: "second image", images: ["data:image/png;base64,Yg=="] }] });
       const wire = s.requests[1].body, serialized = JSON.stringify(wire);
@@ -307,7 +307,37 @@ test("研究 Agent 使用真实工具结果形成成果，重复启动不重复�
   } finally { await f.close(); await s.close(); }
 });
 
-test("阶段暂停保留已完成工具，继续不重做；20 轮上限暂停且重启不自动重发", async () => {
+test("总览提交立即返回，长审稿在后台完成且重复提交不重跑", async () => {
+  const f = fixture(), r = task(f); let calls = 0, release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => release = resolve), started = new Promise<void>(resolve => entered = resolve);
+  const tools = new ResearchTools(r, f.external, f.artifacts, () => {}, undefined, {}, async () => { calls++; entered(); await gate; return { revisionId: "saved", state: "completed" }; });
+  const bridge = await serveToolBroker(tools, new AbortController().signal);
+  try {
+    assert.equal(tools.reviewingGuide, false);
+    const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "propose_guide_revision", arguments: { text: "完整草稿" } } };
+    const first = fetch(bridge.url, { method: "POST", headers: { Authorization: `Bearer ${bridge.token}` }, body: JSON.stringify(body) });
+    await started;
+    assert.equal(tools.reviewingGuide, true);
+    const duplicate = tools.call("propose_guide_revision", { text: "完整草稿" }, "second", new AbortController().signal);
+    assert.equal(calls, 1);
+    const response = await (await first).json() as any;
+    assert.equal(response.result.isError, false);
+    assert.equal((await duplicate).text, response.result.content[0].text);
+    assert.equal(JSON.parse(response.result.content[0].text).accepted, true);
+    assert.equal(tools.reviewingGuide, true);
+    release();
+    const feedback = await tools.settleGuideSubmissions();
+    assert.equal(feedback[0].result.state, "completed");
+    assert.equal(tools.reviewingGuide, false);
+    await tools.call("propose_guide_revision", { text: "完整草稿" }, "third", new AbortController().signal);
+    assert.equal(calls, 1); assert.equal(f.store.all("aiToolReceipt").length, 1);
+    assert.equal(r.steps.length, 1); assert.equal(r.steps[0].state, "completed");
+    const annotations = await fetch(bridge.url, { method: "POST", headers: { Authorization: `Bearer ${bridge.token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) }).then(r => r.json()) as any;
+    assert.equal(annotations.result.tools.find((t: any) => t.name === "propose_guide_revision").annotations.readOnlyHint, false);
+  } finally { release(); await bridge.close(); tools.close(); await f.close(); }
+});
+
+test("阶段暂停保留已完成工具，继续不重做；主动设置 20 轮额度后暂停且重启不自动重发", async () => {
   let count = 0, release!: () => void;
   const first = new Promise<void>(resolve => release = resolve);
   const s = await server(async (_body, _req, res) => { count++; if (count === 1) await first; chat(res, "", [{ id: `notes-${count}`, name: "search_notes", arguments: { query: "" } }]); });
@@ -316,6 +346,7 @@ test("阶段暂停保留已完成工具，继续不重做；20 轮上限暂停�
     const started = await f.research.create({ documentId: f.doc.id, goal: "逐步研究", settings: { connectionId: f.c.id, model: "fixture", textOnly: true } });
     for (let i = 0; i < 100 && count === 0; i++) await new Promise(resolve => setTimeout(resolve, 5));
     f.research.stop(started.id, true); release(); const paused = await finish(f.research, started.id); assert.equal(paused.state, "paused"); assert.equal(paused.calls, 1); assert.equal(paused.messages.filter(m => m.role === "tool").length, 1);
+    f.config.saveModelPolicy(f.c.id, { model: "fixture", execution: { maxRequests: 20 } });
     f.research.resume(started.id); const limited = await finish(f.research, started.id); assert.equal(limited.state, "paused"); assert.equal(limited.calls, 21); assert.match(limited.error || "", /上限/); assert.equal(count, 21);
     f.store.put("aiResearch", { ...limited, state: "running" });
     const restarted = new ResearchService(f.config, f.runtime, f.external, f.artifacts, new Scheduler(2), () => {}); assert.equal(restarted.get(started.id).state, "unknown"); await new Promise(resolve => setTimeout(resolve, 30)); assert.equal(count, 21);
@@ -328,7 +359,7 @@ test("双模型收到同一份资料，失败的一侧不覆盖成功回答", as
   const f = fixture(s.url), second = connection(s.url + "/second"); f.store.put("aiConnection", second);
   try {
     const r = await f.research.create({ documentId: f.doc.id, goal: "对比导数定义", mode: "compare", settings: { connectionId: f.c.id, model: "fixture", textOnly: true }, compareSettings: { connectionId: second.id, model: "fixture", textOnly: true } });
-    const failed = await finish(f.research, r.id); assert.equal(failed.state, "failed"); assert.equal(failed.comparison?.[0].state, "completed"); assert.equal(failed.comparison?.[1].state, "failed"); assert.deepEqual(s.requests[0].body.messages, s.requests[1].body.messages); assert.equal(s.requests[0].body.tools, undefined);
+    const failed = await finish(f.research, r.id); assert.equal(failed.state, "failed"); assert.equal(failed.comparison?.[0].state, "completed"); assert.equal(failed.comparison?.[1].state, "failed"); assert.deepEqual(s.requests[0].body.messages, s.requests[1].body.messages); assert.ok(s.requests[0].body.tools?.every((t: any) => t.function.name === "read_saved_context"));
     fail = false; f.research.resume(r.id); const completed = await finish(f.research, r.id); assert.equal(completed.state, "completed"); assert.equal(s.requests.length, 3); assert.equal(f.research.adopt(r.id, 1).connectionId, second.id);
   } finally { await f.close(); await s.close(); }
 });
@@ -348,5 +379,21 @@ test("外部 MCP 仅执行已启用且按助手授权的只读工具，定义变
     changed = true; await assert.rejects(() => f.external.call(assistant, tools[0].name, {}, new AbortController().signal), /定义已变更/); assert.equal(calls, 1);
     assert.equal(publicAddress("127.0.0.1"), false); assert.equal(publicAddress("192.168.1.1"), false); assert.equal(publicAddress("::1"), false); assert.equal(publicAddress("::ffff:127.0.0.1"), false); assert.equal(publicAddress("8.8.8.8"), true);
     await assert.rejects(() => readPublicPage("http://127.0.0.1/", new AbortController().signal), /私有网络|本机/);
+  } finally { await f.close(); await s.close(); }
+});
+
+
+test("研究达到用户输出额度后保留前段，继续只生成后段", async () => {
+  let calls = 0;
+  const s = await server((_body, _req, res) => {
+    const n = ++calls; events(res, [{ choices: [{ delta: { content: n === 1 ? "前段" : "后段" } }] }, { choices: [{ delta: {}, finish_reason: n === 1 ? "length" : "stop" }] }]);
+  });
+  const f = fixture(s.url);
+  try {
+    f.config.saveModelPolicy(f.c.id, { model: "fixture", execution: { outputTokens: 10 } });
+    const r = await f.research.create({ documentId: f.doc.id, goal: "完整分析", settings: { connectionId: f.c.id, model: "fixture", textOnly: true } });
+    const paused = await finish(f.research, r.id); assert.equal(paused.state, "paused"); assert.equal(paused.answer, "前段");
+    f.config.saveModelPolicy(f.c.id, { model: "fixture", execution: {} }); f.research.resume(r.id);
+    const done = await finish(f.research, r.id); assert.equal(done.state, "completed"); assert.equal(done.answer, "前段后段"); assert.equal(calls, 2);
   } finally { await f.close(); await s.close(); }
 });

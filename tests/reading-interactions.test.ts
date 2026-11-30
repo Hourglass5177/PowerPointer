@@ -93,7 +93,7 @@ test("reading tools work outside page focus, navigation does not", () => {
     ["?", "help"],
   ])
     assert.equal(readingShortcut(key(k), c), action);
-  for (const k of ["ArrowRight", "ArrowDown", "PageDown", "Home", "End"])
+  for (const k of ["ArrowRight", "ArrowUp", "ArrowDown", "PageDown", "Home", "End"])
     assert.equal(readingShortcut(key(k), c), undefined);
   assert.equal(readingShortcut(key("f", { ctrlKey: true }), c), "search");
   assert.equal(readingShortcut(key("f", { metaKey: true }), c), "search");
@@ -103,7 +103,7 @@ test("reading tools work outside page focus, navigation does not", () => {
   );
 });
 test("editing, composition, other workspaces and handled events never trigger shortcuts", () => {
-  for (const k of ["b", "g", "ArrowRight", "?", "0"]) {
+  for (const k of ["b", "g", "ArrowRight", "ArrowUp", "ArrowDown", "?", "0"]) {
     assert.equal(
       readingShortcut(key(k), { ...context, blocked: true }),
       undefined,
@@ -131,21 +131,18 @@ test("editing, composition, other workspaces and handled events never trigger sh
     undefined,
   );
 });
-test("single-key preference and long-press protection keep scrolling available", () => {
+test("single-key preference keeps page navigation available with long-press protection", () => {
   for (const k of ["b", "g", "?", "+", "0"])
     assert.equal(
       readingShortcut(key(k), { ...context, singleKeys: false }),
       undefined,
     );
-  assert.equal(
-    readingShortcut(key("ArrowRight"), { ...context, singleKeys: false }),
-    "next",
-  );
-  assert.equal(
-    readingShortcut(key("ArrowDown", { repeat: true }), context),
-    "down",
-  );
-  for (const k of ["ArrowRight", "b", "?", "+"])
+  for (const [k, action] of [["ArrowRight", "next"], ["ArrowUp", "previous"], ["ArrowDown", "next"]])
+    assert.equal(
+      readingShortcut(key(k), { ...context, singleKeys: false }),
+      action,
+    );
+  for (const k of ["ArrowRight", "ArrowUp", "ArrowDown", "b", "?", "+"])
     assert.equal(readingShortcut(key(k, { repeat: true }), context), undefined);
   assert.equal(
     readingShortcut(key("PageDown", { repeat: true }), context, true),

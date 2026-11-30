@@ -134,6 +134,7 @@ const features = Object.fromEntries(argv.flatMap(a => /^features\\.(\\w+)=false$
 const results = {
   "config/read": { config: { features } },
   "account/read": { account: { type: "chatgpt", planType: "plus" } },
+  "model/list": { data: [{ model: "fake", displayName: "Fake", isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: "" }] },
   "account/rateLimits/read": { rateLimits: { limitId: "codex", primary: { usedPercent: 10 } } },
 };
 createInterface({ input: process.stdin }).on("line", line => {
@@ -150,7 +151,7 @@ test("从 npm 包装脚本启动 app-server 完成连接检查，且清除旧错
   const shim = path.join(dir, "codex.ps1");
   writeFileSync(shim, shims["codex.ps1"].replace("codex.js", "codex.mjs"));
   process.env.FAKE_CODEX_LOG = log;
-  const data = path.join(dir, "data"), store = new Store(data), codex = new Codex(data);
+  const data = path.join(dir, "data"), store = new Store(data), codex = new Codex(data, {}, { storageRoot: path.join(dir, "runtime"), env: { ...process.env, CODEX_HOME: dir } });
   try {
     const config = new AIConfig(store, codex, () => {});
     const saved = store.get<AIConnection>("aiConnection", "codex")!;

@@ -1,4 +1,4 @@
-import { useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { DraftStore, type ChatDraft } from "../shared/drafts.ts";
 import type {
   Conversation,
@@ -18,10 +18,22 @@ export function useChatDraft(
   onResult: (turn: Turn, submittedConversation: string) => Promise<void>,
   setError: (s: string) => void,
   courseId?: string,
-  defaults: AISettings = {},
+  defaults: AISettings & Partial<Pick<ChatDraft, "answerLength">> = {},
+  draftId = `new:${courseId || ""}:${doc?.id || "none"}`,
 ) {
-  const key = `lecture-draft-v2-${courseId ? "course-" + courseId : doc?.id || "none"}-${conversationId || "none"}`;
+  const draftKey = (id: string) => `lecture-draft-v2-${courseId ? "course-" + courseId : doc?.id || "none"}-${id}`;
+  const key = draftKey(conversationId || draftId);
   const data = useSyncExternalStore(drafts.subscribe, () => drafts.get(key));
+  useEffect(() => {
+    if (!conversationId) {
+      try { const prefs = JSON.parse(localStorage.getItem("lecture-chat-preferences") || "{}"); if (Object.keys(prefs).length) drafts.update(key, prefs); } catch {}
+    } else if (!drafts.get(key).model && defaults.model) drafts.update(key, defaults);
+  }, [key, defaults.model]);
+  const rememberSettings = () => {
+    const current = drafts.get(key);
+    drafts.update(key, { model: current.model || defaults.model, connectionId: current.connectionId || defaults.connectionId,
+      reasoningEffort: current.reasoningEffort || defaults.reasoningEffort, answerLength: current.answerLength });
+  };
   const [sending, setSending] = useState(false);
   const pending = useRef(false),
     input = useRef<HTMLTextAreaElement>(null);
@@ -31,6 +43,7 @@ export function useChatDraft(
   const snapshot = (): Omit<QuestionSnapshot, "images" | "sources"> => ({
     documentId: data.pinned?.documentId || doc!.id,
     conversationId,
+    courseId: courseId || undefined,
     page: data.pinned?.page || doc!.page,
     rotation: data.pinned?.rotation ?? doc!.rotation,
     selectedText: data.selectedText,
@@ -49,7 +62,7 @@ export function useChatDraft(
     selections: data.selections || [],
   });
   const selectContext = (text: string, area?: Rect) => {
-    if (!doc || !conversationId || (!text && !area)) return;
+    if (!doc || (!text && !area)) return;
     patch({
       pinned: { page: doc.page, rotation: doc.rotation, documentId: doc.id },
       selectedText: text,
@@ -119,9 +132,9 @@ export function useChatDraft(
     input.current?.focus();
   };
   const send = async () => {
+    const data = drafts.get(key);
     if (
       !doc ||
-      !conversationId ||
       !data.question.trim() ||
       active ||
       pending.current
@@ -168,12 +181,17 @@ export function useChatDraft(
         },
       );
       const cleared = drafts.clearSubmitted(key, revision);
+      // Keep model choices and any text typed while the first question was sending.
+      if (!conversationId) {
+        drafts.update(draftKey(turn.conversationId), { ...drafts.get(key), request: undefined });
+        if (!cleared) drafts.clearSubmitted(key, drafts.get(key).revision);
+      }
       if (cleared)
         for (const ref of frozen.selections || [])
           void api(`/selections/${ref.id}`, { method: "DELETE" }).catch(
             () => {},
           );
-      await onResult(turn, conversationId);
+      await onResult(turn, conversationId || draftId);
     } catch (e: any) {
       if (e.status) drafts.update(key, { request: undefined }, true);
       setError(e.message);
@@ -202,7 +220,7 @@ export function useChatDraft(
     let requestId = sessionStorage.getItem(reqKey) || crypto.randomUUID();
     sessionStorage.setItem(reqKey, requestId);
     try {
-      const turn = await api<Turn>(`/turns/${t.id}/${mode}`, {
+      const turn = await api<Turn>(`/turns/${t.id}/${mode === "retry" && t.state === "paused" ? "continue" : mode}`, {
         method: "POST",
         body: JSON.stringify({ requestId, options }),
       });
@@ -218,9 +236,10 @@ export function useChatDraft(
     }
   };
   return {
+    rememberSettings,
     chatDraft: data,
     patchDraft: patch,
-    draft: doc && conversationId ? snapshot() : undefined,
+    draft: doc ? snapshot() : undefined,
     question: data.question,
     setQuestion: (question: string) => patch({ question }),
     selectedText: data.selectedText,

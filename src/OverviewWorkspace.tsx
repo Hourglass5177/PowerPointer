@@ -1,112 +1,111 @@
-import { useEffect, useState } from "react";
+import { BufferedTextarea } from "./BufferedInput.tsx";
+import { effortLabel } from "../shared/ai.ts";
+import { TurnStatus } from "./chat/TurnStatus.tsx";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Reader } from "./useReader.ts";
-import type { ReadingWindows } from "./useReadingWindows.ts";
-import type { KnowledgeRevision, KnowledgeReadSession, LearningNote, AISettings, Source } from "../shared/types.ts";
-import { chapterName, chapterResults, chapterStateLabels, courseSections, summaryNeedsRefresh } from "../shared/learning.ts";
-import { api } from "./api.ts";
+import type { Overview } from "./useOverview.ts";
+import type { KnowledgeRevision, Source } from "../shared/types.ts";
 import { RichAnswer } from "./RichAnswer.tsx";
 import { Icon } from "./controls.tsx";
-import { CourseImports } from "./CourseImports.tsx";
-import { requestOpenNote } from "./useNotes.ts";
-import { ModelSelect, selectedModel, ProfileButtons } from "./AIControls.tsx";
+import { ModelSelect } from "./AIControls.tsx";
 import { defaultEffort, modelEfforts } from "../shared/ai.ts";
-import { plainPreview } from "../shared/markdown.ts";
-import { ReadingSeedLabel } from "./ReadingSeedLabel.tsx";
+import { GuidePromptPreview } from "./GuidePresetEditor.tsx";
+import { useGuideChat } from "./useGuideChat.ts";
+import { aiErrorMessage } from "../shared/ai-errors.ts";
+import "./overview.css";
 
-export function OverviewWorkspace({ r, windows: w, onCreate }: { r: Reader; windows: ReadingWindows; onCreate: () => void }) {
-  const course = r.course;
-  const [revisions, setRevisions] = useState<KnowledgeRevision[]>([]), [notes, setNotes] = useState<LearningNote[]>([]);
-  const [tab, setTab] = useState("章节目录"), [busy, setBusy] = useState(false), [loading, setLoading] = useState(true), [error, setError] = useState("");
-  const [settings, setSettings] = useState<AISettings>(w.settings), [force, setForce] = useState(false);
-  const [scope, setScope] = useState("current"), [selected, setSelected] = useState<string[]>(r.docId ? [r.docId] : []);
-  const [history, setHistory] = useState("");
-  const [recordId, setRecordId] = useState(""), [record, setRecord] = useState<KnowledgeReadSession>();
-  const progresses = w.knowledgeProgress.filter(p => p.courseId === course?.id);
-  const resultVersion = progresses.map(p => `${p.id}:${p.resultVersion}`).join("|");
+const phaseLabels: Record<string, string> = { preparing: "准备资料", planning: "安排阅读", analyzing: "阅读资料与整理考题", synthesizing: "撰写课程总览", reviewing: "检查讲解与考题出处" };
+const duration = (ms: number) => { const s = Math.floor(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const dateLabel = (date: string) => new Date(date).toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+function sourceMap(revision?: KnowledgeRevision) { return new Map<string, Source>([...(revision?.frameworkSources || []), ...(revision?.pages.flatMap(p => p.sources) || []), ...(revision?.chapters.flatMap(c => c.sources || []) || [])].map(s => [s.id, s])); }
+function GuideBody({ text, sources, r, id }: { text: string; sources: Map<string, Source>; r: Reader; id: string }) {
+  const parts = text.split(/(?=^##\s)/m).filter(s => s.trim()).map((text, i) => ({ text, id: `${id}-section-${i}`, title: /^##\s+(.+)$/m.exec(text)?.[1] || "导读" }));
+  return <div className="guide-article answer answer-v2">
+    {parts.length > 2 && <details className="guide-answer-toc"><summary>本条总览目录</summary><nav>{parts.map(p => <a key={p.id} href={`#${p.id}`} onClick={e => { e.preventDefault(); document.getElementById(p.id)?.scrollIntoView({ block: "start", behavior: "smooth" }); }}>{p.title}</a>)}</nav></details>}
+    {parts.map(p => /考题逐题索引/.test(p.title) ? <details id={p.id} key={p.id} className="guide-question-index"><summary>考题逐题索引 · 查看原题、分值和出处</summary><RichAnswer text={p.text} sources={sources} navigate={r.navigateSource} /></details> : <section id={p.id} key={p.id}><RichAnswer text={p.text} sources={sources} navigate={r.navigateSource} /></section>)}
+  </div>;
+}
+export function OverviewWorkspace({ r, overview: o, onCreate, sourcesVisible, onOpenSources }: { r: Reader; overview: Overview; onCreate: () => void; sourcesVisible: boolean; onOpenSources: () => void }) {
+  const chat = useGuideChat(r, o), root = useRef<HTMLElement>(null), content = useRef<HTMLDivElement>(null), composer = useRef<HTMLTextAreaElement>(null);
+  const follow = useRef(false), [historyOpen, setHistoryOpen] = useState(false);
+  useLayoutEffect(() => { setHistoryOpen(false); follow.current = false; }, [chat.conversationId, o.history]);
+  useLayoutEffect(() => {
+    // The composer and bottom padding are part of this scroll area too.
+    if (follow.current && root.current) root.current.scrollTop = root.current.scrollHeight;
+  }, [chat.turns, o.revisions]);
   useEffect(() => {
-    let disposed = false;
-    if (recordId && tab === "阅读记录") api<KnowledgeReadSession>(`/knowledge/sessions/${recordId}`).then(value => !disposed && setRecord(value)).catch(e => !disposed && setError(e.message));
-    return () => { disposed = true; };
-  }, [recordId, tab, resultVersion]);
-  useEffect(() => { setRecordId(""); setRecord(undefined); }, [course?.id]);
-  const load = async () => { if (course) setRevisions(await api<KnowledgeRevision[]>(`/courses/${course.id}/knowledge`)); };
-  useEffect(() => {
-    let disposed = false;
-    if (!course) { setRevisions([]); setLoading(false); return; }
-    api<KnowledgeRevision[]>(`/courses/${course.id}/knowledge`).then(list => { if (!disposed) { setRevisions(list); setError(""); } }).catch(e => !disposed && setError(e.message)).finally(() => !disposed && setLoading(false));
-    return () => { disposed = true; };
-  }, [course?.id, resultVersion]);
-  useEffect(() => {
-    let disposed = false;
-    if (course) api<LearningNote[]>(`/courses/${course.id}/notes`).then(list => !disposed && setNotes(list)).catch(e => !disposed && setError(e.message));
-    return () => { disposed = true; };
-  }, [course?.id, w.notesVersion]);
-  const perform = async (fn: () => Promise<unknown>) => {
-    setBusy(true); setError("");
-    try { await fn(); await load(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
-  };
-  if (!course) return <main className="workspace-page"><div className="workspace-empty"><h1>把一门课放在一起</h1><p>每份课件就是一个章节。创建课程后，可以从当前章开始整理。</p><button className="primary" onClick={onCreate}>新建课程</button></div></main>;
-  const recent = [...revisions].sort((a, b) => (a.updatedAt || a.createdAt).localeCompare(b.updatedAt || b.createdAt)).at(-1);
-  const active = progresses.find(p => p.state === "building");
-  const live = active || progresses.find(p => p.id === recent?.id);
-  const task = revisions.find(p => p.id === live?.id) || recent;
-  const building = !!active;
-  const currentId = course.selectedDocumentIds.includes(r.docId) ? r.docId : course.selectedDocumentIds[0];
-  const targets = scope === "all" ? course.selectedDocumentIds : scope === "selected" ? selected.filter(id => course.selectedDocumentIds.includes(id)) : currentId ? [currentId] : [];
-  const targetPages = targets.reduce((n, id) => n + (r.documents.find(d => d.id === id)?.pages || 0), 0);
-  const results = chapterResults(revisions, course.documentIds);
-  const statuses = new Map(progresses.flatMap(p => p.chapters || []).map(c => [c.documentId, c]));
-  if (live) for (const chapter of live.chapters || []) statuses.set(chapter.documentId, chapter);
-  const completedPages = [...results.values()].filter(x => course.selectedDocumentIds.includes(x.chapter.documentId)).reduce((n, x) => n + (x.chapter.summaryCompleted ?? x.chapter.completed ?? x.revision.pages.filter(p => p.documentId === x.chapter.documentId && p.state === "completed").length), 0);
-  const totalPages = course.selectedDocumentIds.reduce((n, id) => n + (r.documents.find(d => d.id === id)?.pages || 0), 0);
-  const model = selectedModel(r.models, settings, r.ai.config?.preferences.defaultConnectionId);
-  const resumeDoc = r.documents.find(d => d.id === course.readingPosition?.documentId) || r.documents.find(d => d.id === course.documentIds[0]);
-  const summaryRevision = [...revisions].filter(k => k.summary).sort((a, b) => (a.summaryUpdatedAt || a.createdAt).localeCompare(b.summaryUpdatedAt || b.createdAt)).at(-1);
-  const summaryStale = summaryRevision && summaryNeedsRefresh(summaryRevision, results, course.selectedDocumentIds);
-  const sources = (revision: KnowledgeRevision) => new Map([...revision.pages.flatMap(p => p.sources), ...(revision.overviewChapters || revision.chapters).flatMap(c => c.sources || []), ...(revision.frameworkSources || [])].map(s => [s.id, s]));
-  const answer = (text: string, map: Map<string, Source>) => <div className="answer answer-v2"><RichAnswer text={text} sources={map} navigate={r.navigateSource} /></div>;
-  const start = (overviewOnly = false) => {
-    if (!r.requireAI()) return;
-    void perform(() => api(`/courses/${course.id}/knowledge`, { method: "POST", body: JSON.stringify({ ...settings, force, ...(overviewOnly ? { overviewOnly: true } : scope !== "all" ? { documentIds: targets } : {}) }) }));
-  };
-  const historyRevision = revisions.find(k => k.id === history) || recent;
-  return <main className="workspace-page overview-page" aria-busy={busy || loading}>
-    <header className="page-heading"><div><span className="page-eyebrow">继续学习</span><h1>{course.name}</h1><p>{course.documentIds.length} 个章节 · 已整理 {results.size} 章 · 覆盖 {completedPages}/{totalPages} 页</p></div><button onClick={() => r.setWorkspaceView("materials")}>管理资料</button></header>
-    <CourseImports r={r} />
-    {resumeDoc && <section className="continue-reading"><div><span>上次读到</span><h2>{chapterName(course, resumeDoc)}</h2><p>第 {course.readingPosition?.documentId === resumeDoc.id ? course.readingPosition.page : resumeDoc.page} 页 / 共 {resumeDoc.pages} 页</p></div><button className="primary" onClick={() => r.navigateSource(course.readingPosition?.documentId === resumeDoc.id ? course.readingPosition.page : resumeDoc.page, resumeDoc.id)}>继续阅读 <Icon name="right" size={16} /></button></section>}
-    <section className="chapter-task-controls" aria-label="章节整理">
-      <div className="chapter-task-top"><div><h2>连续阅读课件</h2><p>先建立课程框架，再逐章阅读图文；每批保存进度，随时暂停。</p></div><div className="page-actions">
-        <select aria-label="整理范围" value={scope} disabled={building} onChange={e => setScope(e.target.value)}><option value="current">当前章节</option><option value="selected">所选章节</option><option value="all">全部问答来源</option></select>
-        <details className="popover"><summary aria-label="整理设置"><Icon name="settings" size={18} /></summary><div className="popover-panel overview-settings">
-          <ProfileButtons ai={r.ai} onChange={value => !building && setSettings(value)} /><label>模型<ModelSelect models={r.models} value={settings} ai={r.ai} onChange={value => !building && setSettings({ ...settings, ...value })} /></label>
-          <label>思考强度<select aria-label="整理思考强度" value={settings.reasoningEffort || defaultEffort(model)} disabled={building} onChange={e => setSettings({ ...settings, reasoningEffort: e.target.value })}>{!settings.reasoningEffort && !defaultEffort(model) && <option value="">模型默认</option>}{modelEfforts(model).map(e => <option key={e}>{e}</option>)}</select></label>
-          <label>已有结果<select aria-label="缓存使用方式" value={force ? "force" : "reuse"} disabled={building} onChange={e => setForce(e.target.value === "force")}><option value="reuse">复用相同设置的结果</option><option value="force">重新分析</option></select></label>
-        </div></details>
-        {building ? <button disabled={busy} onClick={() => void perform(() => api(`/knowledge/${active.id}/cancel`, { method: "POST" }))}>暂停整理</button> : <button className="primary" disabled={busy || !targets.length} onClick={() => start()}>{scope === "all" ? "整理全部" : scope === "selected" ? `整理所选章节 (${targets.length})` : "整理本章"}</button>}
+    const observer = new ResizeObserver(() => {
+      if (follow.current && root.current) root.current.scrollTop = root.current.scrollHeight;
+    });
+    if (content.current) observer.observe(content.current);
+    return () => observer.disconnect();
+  }, [o.course?.id]);
+  if (!o.course) return <main className="workspace-page guide-workspace"><div className="guide-shell guide-no-course"><span className="guide-eyebrow">课程总览</span><h1>从一门课程开始</h1><p>把相关资料放在一起，从认识课程开始，一步步学会。</p><button className="primary" onClick={onCreate}>新建课程</button></div></main>;
+  const running = !!chat.active || o.building, disabled = chat.busy || o.busy || chat.loading || running;
+  const needsConnection = !o.model || (o.settings.connectionId === "codex" && !r.auth.authenticated);
+  const canSend = !disabled && !!o.selected.length && !needsConnection && (chat.generateMode ? o.readyToGenerate : !!chat.draft.trim());
+  const submit = () => { follow.current = true; void chat.send(); };
+  const regenerate = () => { chat.prepareGeneration(); requestAnimationFrame(() => composer.current?.focus()); };
+  return <main ref={root} className="workspace-page guide-workspace guide-conversation-workspace" onWheel={e => { if (e.deltaY < 0) follow.current = false; }} onScroll={() => { const el = root.current; if (el) follow.current = !o.history && el.scrollHeight - el.scrollTop - el.clientHeight < 8; }}>
+    <div ref={content} className="guide-shell">
+      <header className="guide-heading"><div><span className="guide-eyebrow">课程总览</span><h1>{o.course.name}</h1><p className="guide-meta"><span>{o.selected.length} 份资料</span><span>{o.pages.toLocaleString()} 页</span><span>{o.preset.name}</span></p></div><div className="guide-heading-actions">
+        <button aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}><Icon name="history" size={17} />对话历史</button>
+        <button disabled={disabled || !o.selected.length} onClick={() => void chat.newConversation()}><Icon name="plus" size={17} />新对话</button>
+        {!sourcesVisible && <button onClick={onOpenSources}><Icon name="slides" size={17} />资料来源</button>}
+      </div></header>
+      {historyOpen && <nav className="guide-conversation-history" aria-label="总览对话历史">{chat.conversations.map(c => <button key={c.id} aria-current={c.id === chat.conversationId ? "true" : undefined} onClick={() => chat.select(c.id)}><strong>{c.title}</strong><span>{dateLabel(c.updatedAt || c.createdAt)}</span></button>)}</nav>}
+      <div className="guide-toolbar"><fieldset disabled={disabled}><legend className="sr-only">模型与学习目标</legend>
+        <label className="guide-preset-select">学习目标<select aria-label="学习预设" value={o.preset.id} onChange={e => o.choosePreset(e.target.value)}>{o.presets.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+        <div className="guide-model-control"><ModelSelect models={r.models} value={o.settings} ai={r.ai} onChange={value => o.setSettings(s => ({ ...s, ...value }))} /></div>
+        <label className="guide-web"><input type="checkbox" checked={!!o.settings.webSearch} onChange={e => o.setSettings(s => ({ ...s, webSearch: e.target.checked }))} />联网补充</label>
+      </fieldset><details className="popover"><summary aria-label="总览设置"><Icon name="tools" size={18} /></summary><div className="popover-panel guide-settings"><label>思考强度<select disabled={disabled} value={o.settings.reasoningEffort || defaultEffort(o.model)} onChange={e => o.setSettings(s => ({ ...s, reasoningEffort: e.target.value }))}><option value="">模型默认</option>{modelEfforts(o.model).map(e => <option key={e} value={e}>{effortLabel(e)}</option>)}</select></label><button onClick={() => window.dispatchEvent(new CustomEvent("pointer:connect", { detail: "guide-presets" }))}>管理学习预设</button></div></details></div>
+      {needsConnection && <div className="guide-connection" role="status"><p>请选择可用的 AI 模型后继续。</p><button onClick={() => window.dispatchEvent(new CustomEvent("pointer:connect"))}>连接设置</button></div>}
+      <div className="guide-result-tools"><div><span className="guide-result-label">{chat.conversation?.title || "新的学习对话"}</span>{o.building && <span className="guide-live-status" role="status"><span className="guide-progress-dot is-running" />{phaseLabels[o.task?.phase || "preparing"] || "生成课程总览"} · {duration(o.elapsed)}</span>}{o.stale && <span className="guide-stale">资料或学习目标有变化</span>}</div><div>
+        {o.current && <button onClick={() => { o.setSelectedHistory(o.current!.id); o.setHistory(true); }}>当前采用稿</button>}
+        {!!o.revisions.length && <button aria-pressed={o.history} onClick={() => o.setHistory(!o.history)}>{o.history ? "返回对话" : "总览版本"}</button>}
+        <button disabled={disabled || !o.selected.length} onClick={regenerate}>重新生成</button>
+        {!!o.recordRevision && <button aria-expanded={o.details} onClick={() => o.setDetails(!o.details)}>执行详情</button>}
       </div></div>
-      <div className="chapter-task-meta"><span>{scope === "current" && currentId ? chapterName(course, r.documents.find(d => d.id === currentId) || { id: currentId, name: "正在载入章节" }) + " · " : ""}{targetPages} 页 · {model?.displayName || "连接后选择模型"} · {settings.reasoningEffort || model?.defaultReasoningEffort || "默认强度"} · {force ? "重新分析" : "优先复用结果"}</span><button disabled={busy || building || !results.size} onClick={() => start(true)}>汇总已整理章节</button></div>
-      {live && <div className="chapter-live" role="status"><span className={building ? "status-dot" : ""} /><span>{building ? live.phase === "framework" ? "正在建立课程框架" : live.phase === "overview" ? "正在汇总已整理章节" : live.phase === "chapter" ? "正在汇总本章" : "正在读取" : live.state === "paused" ? "已暂停" : live.state === "completed" ? "本次整理完成" : "本次整理有未完成内容"}{live.activeDocumentId ? ` · ${chapterName(course, r.documents.find(d => d.id === live.activeDocumentId) || { id: live.activeDocumentId, name: "来源已删除" })}` : ""}{building && live.activePages?.length ? ` · 正在阅读第 ${Math.min(...live.activePages)}–${Math.max(...live.activePages)} 页` : ""} · 已读 {live.completed}/{live.total} 页 · 未读 {Math.max(0, live.total - live.completed - live.failed)} 页{live.failed ? ` · 失败 ${live.failed} 页` : ""} · 复用 {live.reused || 0} 页</span>{!building && task && ["paused", "partial", "failed"].includes(task.state) && <button disabled={busy} onClick={() => { if (r.requireAI()) void perform(() => api(`/knowledge/${task.id}/resume`, { method: "POST", body: JSON.stringify({ retryFailed: task.state !== "paused" }) })); }}>{task.state === "paused" ? "继续整理" : "重试未完成内容"}</button>}</div>}
-      {building && <progress className="overview-progress" max={Math.max(1, active.total)} value={active.completed} aria-label="已成功读取页数" />}
-      {task?.error && <p className="turn-error">{task.error}</p>}
-      {error && <p className="turn-error" role="alert">{error}</p>}
-      {scope === "selected" && <p className="muted">在下面勾选要整理的章节。资料是否参与问答，仍在“资料”页管理。</p>}
-    </section>
-    {recent?.framework && <section className="overview-framework"><div className="section-title"><h2>课程初步框架</h2><span>目录与开头预览 · 不计入已读页数</span></div>{answer(recent.framework, sources(recent))}<ReadingSeedLabel seed={recent.baseCheckpoint} /></section>}
-    <div className="view-tabs">{["章节目录", "课程汇总", "逐页要点", "阅读记录", "历史版本"].map(t => <button key={t} aria-pressed={tab === t} onClick={() => setTab(t)}>{t}</button>)}</div>
-    <section className="overview-results" aria-label={tab}>
-      {tab === "章节目录" && <>{courseSections(course).map(section => <section className="chapter-section" key={section.id}><h2>{section.name}</h2>{section.documentIds.map((id, i) => {
-        const doc = r.documents.find(d => d.id === id); if (!doc) return null;
-        const result = results.get(id), status = statuses.get(id), allowed = course.selectedDocumentIds.includes(id);
-        const readingRevision = [...revisions].reverse().find(k => k.chapters.some(c => c.documentId === id && c.sessionId));
-        const readingResult = readingRevision?.chapters.find(c => c.documentId === id);
-        const resumable = readingRevision && ["paused", "partial", "failed"].includes(readingRevision.state);
-        return <div className="chapter-row" key={id}>{scope === "selected" && <input type="checkbox" aria-label={`整理章节 ${chapterName(course, doc)}`} checked={selected.includes(id)} disabled={!allowed || building} onChange={e => setSelected(s => e.target.checked ? [...new Set([...s, id])] : s.filter(x => x !== id))} />}<span className="chapter-number">{String(i + 1).padStart(2, "0")}</span><details className="chapter-content"><summary><strong>{chapterName(course, doc)}</strong><small>{doc.pages} 页 · {chapterStateLabels[status?.state || (result ? "completed" : "queued")]}{status?.completed !== undefined && status.state !== "queued" ? ` · ${status.completed}/${status.total || doc.pages} 页` : ""}{status?.failed ? ` · 失败 ${status.failed}` : ""}{!allowed ? " · 未用于问答" : ""}</small></summary>{result ? <>{answer(result.chapter.summary, sources(result.revision))}<p className="muted chapter-result-meta">{result.revision.settings.model || "历史模型"} · {result.chapter.summaryCompleted ?? result.chapter.completed ?? 0}/{doc.pages} 页 · {new Date(result.chapter.updatedAt || result.revision.createdAt).toLocaleString("zh-CN")}</p></> : <p className="muted">还没有本章摘要。你可以先阅读原文，或单独整理本章。</p>}<div className="page-actions">{readingResult?.sessionId && <button onClick={() => { setRecordId(readingResult.sessionId!); setTab("阅读记录"); }}>查看阅读记录</button>}<button disabled={!allowed || busy} onClick={() => void perform(async () => { await r.newConversation(id); r.navigateSource(doc.page, id); })}>基于本章提问</button>{!building && <button disabled={!allowed || busy} onClick={() => { if (r.requireAI()) void perform(() => resumable ? api(`/knowledge/${readingRevision.id}/resume`, { method: "POST", body: JSON.stringify({ retryFailed: true }) }) : api(`/courses/${course.id}/knowledge`, { method: "POST", body: JSON.stringify({ ...settings, force, documentIds: [id] }) })); }}>{resumable ? "继续原整理任务" : "整理本章"}</button>}</div><ReadingSeedLabel seed={readingResult?.checkpoint} />{status?.failed ? task?.pages.filter(p => p.documentId === id && p.state === "failed").map(p => <p key={p.page} className="turn-error">第 {p.page} 页：{p.error}</p>) : null}</details><button aria-label={`阅读 ${chapterName(course, doc)}`} onClick={() => r.navigateSource(doc.page, doc.id)}><Icon name="right" size={16} /></button></div>;
-      })}</section>)}{!course.documentIds.length && <div className="workspace-empty"><p>添加课件后，章节目录会自动出现在这里。</p><button onClick={() => r.setWorkspaceView("materials")}>添加资料</button></div>}</>}
-      {tab === "课程汇总" && (summaryRevision ? <><div className="coverage-note">本次汇总覆盖 {(summaryRevision.checkpoint?.completed ?? summaryRevision.chapters.reduce((n, c) => n + (c.summaryCompleted ?? c.completed ?? 0), 0))}/{summaryRevision.checkpoint?.total ?? summaryRevision.total} 页{summaryStale ? " · 章节或来源已有变化，可重新汇总" : ""}</div>{answer(summaryRevision.summary, sources(summaryRevision))}</> : <div className="workspace-empty"><p>先整理至少一章，再把已整理内容串联起来。</p><button disabled={busy || building || !results.size} onClick={() => start(true)}>汇总已整理章节</button></div>)}
-      {tab === "逐页要点" && <>{recent?.pages.length ? recent.pages.map(p => <details key={p.documentId + p.page}><summary>{r.documents.find(d => d.id === p.documentId)?.name || "来源已删除"} · 第 {p.page} 页{p.state === "failed" ? " · 失败" : ""}</summary>{p.error ? <p className="turn-error">{p.error}</p> : answer(p.summary || "", new Map(p.sources.map(s => [s.id, s])))}</details>) : <p className="muted">本次任务尚无页面要点；旧内容可以在历史版本中查看。</p>}</>}
-      {tab === "阅读记录" && <><select aria-label="阅读会话" value={recordId} onChange={e => setRecordId(e.target.value)}><option value="">选择课程或章节会话</option>{[...new Map(revisions.flatMap(k => [...(k.courseSessionId ? [{ id: k.courseSessionId, title: "课程总览" }] : []), ...k.chapters.filter(c => c.sessionId).map(c => ({ id: c.sessionId!, title: r.documents.find(d => d.id === c.documentId)?.name || "历史章节" }))]).map(s => [s.id, s])).values()].map(s => <option key={s.id} value={s.id}>{s.title} · {s.id.slice(0, 6)}</option>)}</select>{record && record.id === recordId ? <><ReadingSeedLabel seed={record.checkpoint} />{record.parent && <p className="muted">阅读起点：{record.parent.title} · 已读 {record.parent.completed}/{record.parent.total} 页</p>}{record.turns.map((t, i) => <details key={t.id}><summary>第 {i + 1} 轮 · {t.pages.length ? `第 ${Math.min(...t.pages)}–${Math.max(...t.pages)} 页` : t.key === "chapter" ? "章节成果" : t.key === "framework" ? "课程框架" : t.key.startsWith("preview:") ? "开头预览" : "课程更新"} · {t.state === "completed" ? "已完成" : t.state === "failed" ? "未完成" : "处理中"}</summary>{t.error && <p className="turn-error">{t.error}</p>}{answer(t.answer, new Map(record.turns.flatMap(x => x.sources).map(x => [x.id, x])))}</details>)}</> : <p className="muted">选择一个会话查看连续阅读过程。旧版逐页结果仍保留在历史版本中。</p>}</>}
-      {tab === "历史版本" && <>{revisions.length ? <><select aria-label="历史整理版本" value={historyRevision?.id || ""} onChange={e => setHistory(e.target.value)}>{[...revisions].reverse().map(k => <option key={k.id} value={k.id}>{new Date(k.createdAt).toLocaleString("zh-CN")} · {k.documentIds.length} 章 · {k.settings.model || "历史模型"}</option>)}</select>{historyRevision && <><p className="muted">保留的历史结果。来源变更后不会自动重新分析。</p>{historyRevision.summary && answer(historyRevision.summary, sources(historyRevision))}{historyRevision.chapters.filter(c => c.summary).map(c => <details key={c.documentId}><summary>{r.documents.find(d => d.id === c.documentId)?.name || "来源已删除"}</summary>{answer(c.summary, sources(historyRevision))}</details>)}</>}</> : <p className="muted">暂无历史整理。</p>}</>}
-    </section>
-    {!!notes.length && <section className="recent-notes"><div className="section-title"><h2>最近笔记</h2><span>{notes.length} 条</span></div>{notes.slice(0, 3).map(n => <button key={n.id} onClick={() => requestOpenNote(n.id)}><Icon name="edit" size={17} /><span><strong>{n.title}</strong><small>{plainPreview(n.text, 80)}</small></span><Icon name="right" size={16} /></button>)}</section>}
+      {o.details && <><ExecutionRecord r={r} overview={o} /><GuidePromptPreview preset={o.preset} />{o.recordRevision?.coverage && <p className="guide-notice">实际读取 {o.recordRevision.coverage.reduce((n, c) => n + c.textPages.length, 0)} 页正文、{o.recordRevision.coverage.reduce((n, c) => n + c.imagePages.length, 0)} 页图像；结构索引不等于正文阅读。</p>}</>}
+      {o.history && (chat.error || o.error) && <p className="guide-error" role="alert">{aiErrorMessage(chat.error || o.error)}</p>}
+      {chat.connectionLost && <p className="guide-notice" role="status">连接已断开，正在重连。已发送的问题会保留。</p>}
+      {o.history ? <section className="guide-version-preview"><div className="guide-history-bar"><label>总览版本<select aria-label="历史版本" value={o.viewed?.id || ""} onChange={e => o.setSelectedHistory(e.target.value)}>{[...o.revisions].reverse().map(k => <option key={k.id} value={k.id}>{dateLabel(k.createdAt)} · {k.id === o.course?.knowledgeRevisionId ? "当前采用" : k.publication === "draft" ? "待采用" : "历史版本"}</option>)}</select></label><button onClick={() => o.setHistory(false)}>返回对话</button></div>{o.viewed && <><GuideBody id={`version-${o.viewed.id}`} r={r} text={o.viewed.summary || "此版本还没有完整正文。"} sources={sourceMap(o.viewed)} />{o.viewed.publication === "draft" && <button className="primary" disabled={o.busy || o.viewed.state !== "completed"} onClick={() => void o.adopt(o.viewed!)}>采用为当前总览</button>}</>}</section> : <div className="guide-dialogue" aria-label="总览对话记录">
+        {chat.loading ? <p role="status">正在读取对话…</p> : !chat.turns.length && <section className="guide-chat-empty"><Icon name="map" size={28} /><h2>从认识这门课开始</h2><p>告诉我你的基础和目标。我会结合资料解释课程、整理重点，并给出学习顺序。</p><div className="guide-starter-actions">{["我是零基础，希望先看懂这门课，再按考点和题型速通。", "我想系统学懂这门课，请说明概念之间的关系和先修知识。"].map(text => <button key={text} onClick={() => { chat.setDraft(text); composer.current?.focus(); }}>{text}</button>)}</div></section>}
+        {chat.turns.map(t => {
+          const revision = o.revisions.find(k => k.id === t.guideRevisionId), full = revision?.summary || t.answer;
+          const sources = new Map([...sourceMap(revision), ...t.snapshot.sources.map(s => [s.id, s] as const), ...(t.toolSources || []).map(s => [s.id, s] as const)]);
+          return <article className="guide-chat-turn" id={`guide-message-${t.id}`} key={t.id}>
+            <div className="guide-user-message"><div>{t.question}</div></div>
+            <div className="guide-assistant-message"><div className="guide-message-label">Power Pointer{revision && <span>{revision.id === o.course?.knowledgeRevisionId ? "当前采用稿" : revision.publication === "draft" ? "总览草稿" : "课程总览"}</span>}</div>
+              {revision && t.answer && revision.requestTurnId !== t.id && t.answer !== full && <RichAnswer text={t.answer} sources={sources} navigate={r.navigateSource} />}
+              {full ? <GuideBody id={`guide-${t.id}`} r={r} text={full} sources={sources} /> : <p className="guide-notice" role="status">{t.state === "generating" || t.state === "preparing" ? "正在准备回答…" : "还没有完整回答。"}</p>}
+              {(!revision || ["preparing", "generating"].includes(t.state)) && <TurnStatus turn={t} />}
+              {t.error && <p className="guide-error" role="alert">{aiErrorMessage(t.error)}</p>}
+              {revision?.qualityIssues?.map(issue => <p className="guide-error" key={issue}>{issue}</p>)}
+              <div className="guide-message-actions">{revision?.publication === "draft" && <button className="primary" disabled={o.busy || revision.state !== "completed" || !!revision.qualityIssues?.length} onClick={() => void o.adopt(revision)}>采用为当前总览</button>}{["failed", "stopped", "unknown"].includes(t.state) && <button disabled={disabled} onClick={() => void chat.retry(t)}>继续 / 重试</button>}</div>
+            </div>
+          </article>;
+        })}
+        {o.building && <section className="guide-progress" role="status"><div className="guide-progress-top"><strong>{phaseLabels[o.task?.phase || "preparing"] || "生成课程总览"}</strong><time>{duration(o.elapsed)}</time></div><p>已分析 {o.task?.analyzedDocumentIds?.length || 0} / {o.task?.documentIds.length || o.selected.length} 份资料。</p>{o.task?.retries?.map(retry => <p key={`${retry.sessionId}:${retry.key}`}>{retry.title}：{retry.message}（第 {retry.attempt} 次{retry.maxRetries === null ? "，不限次数" : ` / ${retry.maxRetries}`}）</p>)}</section>}
+      </div>}
+      {!o.history && <form className="guide-composer" onSubmit={e => { e.preventDefault(); submit(); }}>
+        {(chat.error || o.error) && <p className="guide-error" role="alert">{aiErrorMessage(chat.error || o.error)}</p>}
+        <div className="guide-composer-heading"><span>{chat.generateMode ? "补充本次学习要求" : "继续讨论这门课"}</span>{chat.generateMode && !(!chat.conversation?.guideRevisionId && !chat.turns.length) && <button type="button" onClick={() => chat.setGenerating(false)}>返回问答</button>}</div>
+        <BufferedTextarea key={`${r.courseId}:${chat.conversationId}`} ref={composer} aria-label={chat.generateMode ? "总览补充要求" : "总览对话输入"} rows={3} placeholder={chat.generateMode ? "可选：我的基础、考试目标、可用时间、特别想解决的问题…" : "继续追问，或告诉我你想怎样修改总览…"} value={chat.draft} onChange={e => chat.setDraft(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (canSend) submit(); } }} />
+        <div className="guide-composer-footer"><span>{chat.generateMode ? "留空则按所选学习目标生成" : "Enter 发送 · Shift+Enter 换行"}</span>{running ? <button type="button" onClick={() => void chat.stop()} disabled={chat.busy}><Icon name="stop" size={16} />停止</button> : <button className="primary" type="submit" disabled={!canSend}>{chat.generateMode ? "生成总览" : "发送"}<Icon name="right" size={16} /></button>}</div>
+      </form>}
+    </div>
   </main>;
+}
+
+function ExecutionRecord({ r, overview: o }: { r: Reader; overview: Overview }) {
+  const revision = o.recordRevision;
+  const sources = new Map(o.record?.turns.flatMap(t => t.sources).map(s => [s.id, s]) || []);
+  return <section className="guide-records" aria-label="执行记录">
+    <div className="guide-records-heading"><div><h2>执行记录</h2><p>{revision?.kind === "guide" ? `${revision.analyzedDocumentIds?.length || 0} 份课件已分析 · ${revision.calls || 0} 次分析请求 · ${duration(revision.elapsedMs || 0)}` : "旧版逐页整理记录"}</p></div><button aria-label="关闭执行记录" onClick={() => o.setDetails(false)}><Icon name="close" size={16} /></button></div>
+    {o.sessionOptions.length > 1 && <select aria-label="历史阅读会话" value={o.activeRecordId} onChange={e => o.setRecordId(e.target.value)}>{o.sessionOptions.map(s => <option value={s.id} key={s.id}>{s.title}</option>)}</select>}
+    {o.recordLoading && <p role="status">正在读取执行记录…</p>}{o.recordError && <p className="turn-error" role="alert">{o.recordError}</p>}
+    {o.record?.turns.map((turn, i) => <details key={turn.id}><summary>{turn.key.startsWith("guide") ? "导读综合" : `资料分析 ${i + 1}`}<span>{turn.state === "completed" ? "完成" : "未完成"}</span></summary><p>{turn.sources.length} 处资料来源 · {turn.images.length} 幅图像{turn.evidence?.length ? ` · ${turn.evidence.length} 条补充查阅记录` : ""}</p><RichAnswer text={turn.answer || (turn.error ? aiErrorMessage(turn.error) : "")} sources={sources} navigate={r.navigateSource} /></details>)}
+    {!o.sessionOptions.length && revision?.pages.map(p => <details key={p.documentId + p.page}><summary>{r.documents.find(d => d.id === p.documentId)?.name || "历史课件"} · 第 {p.page} 页</summary><RichAnswer text={p.summary || p.error || ""} sources={new Map(p.sources.map(s => [s.id, s]))} navigate={r.navigateSource} /></details>)}
+  </section>;
 }

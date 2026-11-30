@@ -1,3 +1,4 @@
+import { LEARNING_CONTEXT_VERSION } from "../server/learning-background.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, mkdirSync, copyFileSync } from "node:fs";
@@ -6,8 +7,10 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { Store } from "../server/store.ts";
 import { ChatService } from "../server/chat.ts";
+import { Lifecycle } from "../server/lifecycle.ts";
+import type { Codex } from "../server/codex.ts";
 import { DraftStore } from "../shared/drafts.ts";
-import { sourceMap, citedSources, portableAnswer, deletedSources } from "../shared/chat.ts";
+import { sourceMap, citedSources, groupSources, portableAnswer, deletedSources } from "../shared/chat.ts";
 import { ReadTools } from "../server/reader-tools.ts";
 import type {
   Conversation,
@@ -31,6 +34,7 @@ function fixture() {
     createdAt: "2026-10-01",
   };
   const c: Conversation = {
+    contextVersion: LEARNING_CONTEXT_VERSION,
     id: randomUUID(),
     documentId: doc.id,
     title: "新会话",
@@ -99,6 +103,59 @@ function fixture() {
     },
   };
 }
+test("首条问题与新会话一起保存，拒绝无效首问且网络重试不重复建会话", () => {
+  const f = fixture();
+  try {
+    f.store.remove("conversation", f.c.id);
+    const snapshot = { ...f.snapshot, conversationId: "" };
+    assert.throws(() => f.service.create("越界", { ...snapshot, page: 999 }), /页码/);
+    assert.throws(() => f.service.create("   ", snapshot), /请输入问题/);
+    assert.equal(f.store.all("conversation").length, 0);
+    const requestId = randomUUID();
+    const turn = f.service.create("首次问题", snapshot, requestId);
+    assert.equal(f.service.create("首次问题", snapshot, requestId).id, turn.id);
+    assert.equal(f.store.all("conversation").length, 1);
+    assert.equal(f.store.conversation(turn.conversationId)?.title, "首次问题");
+    assert.equal(turn.snapshot.conversationId, turn.conversationId);
+    assert.equal(f.store.turnsOf(turn.conversationId).length, 1);
+    assert.equal(f.executions.length, 1);
+  } finally { f.close(); }
+});
+
+test("新会话首问核对课程来源，保存课程归属与背景", () => {
+  const f = fixture();
+  try {
+    f.store.remove("conversation", f.c.id);
+    const courseId = randomUUID(), snapshot = { ...f.snapshot, conversationId: "", courseId };
+    assert.throws(() => f.service.create("问题", snapshot), /课程不存在/);
+    f.store.put("course", { id: courseId, name: "课程", documentIds: [f.doc.id], selectedDocumentIds: [] });
+    assert.throws(() => f.service.create("问题", snapshot), /选中当前课件/);
+    assert.equal(f.store.all("conversation").length, 0);
+    f.store.put("course", { id: courseId, name: "课程", documentIds: [f.doc.id], selectedDocumentIds: [f.doc.id] });
+    const turn = f.service.create("问题", snapshot);
+    assert.equal(f.store.conversation(turn.conversationId)?.courseId, courseId);
+    assert.ok(f.store.conversation(turn.conversationId)?.readingSeed);
+    assert.deepEqual(turn.snapshot.documentIds, [f.doc.id]);
+  } finally { f.close(); }
+});
+
+test("清理空会话，保留已发送但失败的问题及未发送选区", () => {
+  const f = fixture();
+  try {
+    const sent = f.add("已发送问题");
+    f.store.put("turn", { ...sent, state: "failed", answer: "" });
+    const empty = { ...f.c, id: randomUUID(), archived: true };
+    f.store.put("conversation", empty);
+    f.store.put("selection", { id: "draft-selection", conversationId: empty.id, text: "未发送引用" });
+    const lifecycle = new Lifecycle(f.store, {} as Codex, () => {}, () => {});
+    assert.equal(lifecycle.removeEmptyConversations(), 1);
+    assert.equal(f.store.conversation(empty.id), undefined);
+    assert.ok(f.store.conversation(f.c.id));
+    assert.equal(f.store.get<{ conversationId?: string }>("selection", "draft-selection")?.conversationId, undefined);
+    assert.equal(lifecycle.removeEmptyConversations(), 0);
+  } finally { f.close(); }
+});
+
 test("发送幂等、跨会话追问拒绝，重复请求不重复生成", () => {
   const f = fixture();
   try {
@@ -315,6 +372,20 @@ test("引用只显示实际有效来源，保留历史工具来源及可复制�
   } finally {
     f.close();
   }
+});
+
+test("回答来源按课件去重排序并合并连续页，同名文件仍分别显示", () => {
+  const source = (page: number, documentId = "dfa") => ({ id: `${documentId}-${page}`, documentId, documentName: "02-DFA.ppt", page, text: `第${page}页` });
+  const cited = [source(53), source(57), source(55), source(56), ...Array.from({ length: 51 }, (_, i) => source(51 - i)), { ...source(2), id: "another-excerpt" }, source(9, "other-file")];
+  const groups = groupSources(cited);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].pages, "P1~51, 53, 55~57");
+  assert.equal(groups[0].sources.length, 55);
+  assert.equal(groups[0].sources[0].page, 1);
+  assert.equal(groups[1].pages, "P9");
+  assert.equal(groups[1].documentId, "other-file");
+  assert.equal(groupSources([{ ...source(3), deleted: true }])[0].deleted, true);
+  assert.deepEqual(groupSources([]), []);
 });
 test("只读课件工具遵守页码范围，真实图像读取不允许任意路径或未知工具", async () => {
   const f = fixture();

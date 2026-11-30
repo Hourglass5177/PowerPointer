@@ -74,7 +74,7 @@ function setup(
 
 test("格式识别拒绝伪装、损坏和加密文件，支持真实 PPTX 容器", () => {
   assert.equal(fileFormat(fixture, "中文 空格.pptx"), "pptx");
-  assert.throws(() => fileFormat(Buffer.from("hello"), "fake.pdf"), /请选择/);
+  assert.throws(() => fileFormat(Buffer.from("hello"), "fake.pdf"), /内容与扩展名/);
   assert.throws(
     () => fileFormat(Buffer.from("PK\u0003\u0004broken"), "bad.pptx"),
     /损坏/,
@@ -104,7 +104,7 @@ test("格式识别拒绝伪装、损坏和加密文件，支持真实 PPTX 容�
     /加密/,
   );
 });
-test("PPTX 格式检查允许大型媒体，仍限制实际解压的 XML", () => {
+test("PPTX 格式检查允许大型媒体和 XML，按块识别格式", () => {
   const large = new Uint8Array(100 * 1024 * 1024 + 1);
   const xml = {
     "[Content_Types].xml": strToU8("application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
@@ -113,7 +113,7 @@ test("PPTX 格式检查允许大型媒体，仍限制实际解压的 XML", () =>
   const media = Buffer.from(zipSync({ ...xml, "ppt/media/video.mp4": large }, { level: 1 }));
   assert.equal(fileFormat(media, "large-media.pptx"), "pptx");
   const oversizedXml = Buffer.from(zipSync({ ...xml, "ppt/presentation.xml": large }, { level: 1 }));
-  assert.throws(() => fileFormat(oversizedXml, "oversized-xml.pptx"), /解压体积过大/);
+  assert.equal(fileFormat(oversizedXml, "oversized-xml.pptx"), "pptx");
 });
 test("取消后立即重试不会被旧任务覆盖，检测引擎期间取消也保持取消状态", async () => {
   let calls = 0;
@@ -282,7 +282,7 @@ test("超时、引擎缺失、保护错误明确失败；兼容引擎只在手�
   );
   try {
     const j = await timed.manager.create(fixture, "A.pptx");
-    assert.match((await settled(timed.manager, j.id)).error!, /超时/);
+    assert.match((await settled(timed.manager, j.id)).error!, /等待时间|超时/);
     assert.equal(timed.docs.length, 0);
   } finally {
     timed.clean();

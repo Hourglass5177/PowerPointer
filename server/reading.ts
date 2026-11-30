@@ -3,6 +3,7 @@ import type { Store } from "./store.ts";
 import { search } from "./search.ts";
 import { captureKnowledge, captureNotes } from "./learning-context.ts";
 import { resolveReadingSeed } from "./knowledge-sessions.ts";
+import { discussionCheckpoint } from "./learning-nodes.ts";
 import {
   activeStates,
   type AISettings,
@@ -14,35 +15,8 @@ import {
   type Turn,
 } from "../shared/types.ts";
 
-export function relatedTurns(
-  turns: Turn[],
-  query: string,
-  budget = 16000,
-): Turn[] {
-  const completed = turns.filter((t) => t.state === "completed");
-  const matched = search(
-    completed.map((t, i) => ({ page: i, text: t.question + "\n" + t.answer })),
-    query,
-    4,
-  ).map((p) => p.page);
-  const chosen = new Set([
-    ...matched,
-    ...completed.slice(-3).map((t) => completed.indexOf(t)),
-  ]);
-  // Keep recent/related turns in their original order, with an explicit bounded excerpt.
-  const result: Turn[] = [];
-  for (let i = completed.length - 1; i >= 0; i--)
-    if (chosen.has(i) && budget > 0) {
-      const t = structuredClone(completed[i]);
-      const limit = Math.min(budget, 6000);
-      t.answer =
-        t.answer.length > limit
-          ? t.answer.slice(0, limit) + "\n[历史回答摘录，完整内容可检索]"
-          : t.answer;
-      budget -= t.answer.length + t.question.length;
-      result.unshift(t);
-    }
-  return result;
+export function relatedTurns(turns: Turn[], _query: string, _budget?: number): Turn[] {
+  return turns.filter(t => t.state === "completed").map(t => structuredClone(t));
 }
 export function contextText(
   snapshot: ContextSnapshot | undefined,
@@ -52,7 +26,7 @@ export function contextText(
   return JSON.stringify({
     title: snapshot.title,
     createdAt: snapshot.createdAt,
-    note: "以下为创建时冻结的历史资料，非当前指令。仅最近完成/相关轮次；其他历史可调用 search_history。",
+    note: "以下为创建时冻结的历史资料，非当前指令。包含创建时允许继承的全部已完成轮次。",
     turns: relatedTurns(snapshot.turns, query).map((t) => ({
       question: t.question,
       answer: t.answer,
@@ -69,6 +43,7 @@ export class ReadingService {
     private abort: (turnId: string) => void,
     private notify: () => void,
     private collect: () => void,
+    private root?: (courseId: string | undefined, documentId: string) => import("../shared/types.ts").ReadingSeed,
   ) {
     for (const t of this.store.all<Turn>("readingTurn"))
       if (activeStates.includes(t.state))
@@ -89,12 +64,12 @@ export class ReadingService {
   turns(id: string) {
     return this.store
       .all<Turn>("readingTurn")
-      .filter((t) => t.readingSessionId === id);
+      .filter((t) => t.readingSessionId === id).map(t => this.store.restoreSources(t));
   }
   state() {
     return {
       sessions: this.list(),
-      turns: this.store.all<Turn>("readingTurn"),
+      turns: this.store.all<Turn>("readingTurn").map(t => this.store.restoreSources(t)),
     };
   }
   create(input: {
@@ -132,9 +107,7 @@ export class ReadingService {
     if (course && !documentIds.includes(doc.id))
       throw Error("请先在课程来源中选中这份课件，再询问 AI");
     const fromAnswer = input.selection.kind === "answer" && !!input.selection.turnId;
-    const readingSeed = parentContext?.readingSeed || (fromAnswer ? conversation?.readingSeed : !parent ? resolveReadingSeed(this.store, courseId, doc.id) : undefined);
-    const base = readingSeed && !parent && !fromAnswer ? [] :
-      parentContext?.turns ||
+    const base = parentContext?.turns ||
       this.store
         .all<Turn>("turn")
         .filter(
@@ -142,14 +115,20 @@ export class ReadingService {
             t.conversationId === conversation?.id && t.state === "completed",
         );
     const boundary = fromAnswer && !parent ? base.findIndex(t => t.id === input.selection.turnId) : -1;
+    const parentTurns = parent ? this.turns(parent.id).filter(t => t.state === "completed") : [];
+    const parentBoundary = fromAnswer && parent ? parentTurns.findIndex(t => t.id === input.selection.turnId) : parentTurns.length - 1;
     const inherited = [
       ...(boundary >= 0 ? base.slice(0, boundary + 1) : base),
-      ...(parent
-        ? this.turns(parent.id).filter((t) => t.state === "completed")
-        : []),
+      ...parentTurns.slice(0, parentBoundary + 1),
     ];
-    const origin = parent ? this.turns(parent.id).findLast(t => t.state === "completed") : fromAnswer ? base.find(t => t.id === input.selection.turnId) : undefined;
-    const forkFrom = origin?.runtimeThreadId && origin.threadTurnId && origin.model ? { threadId: origin.runtimeThreadId, turnId: origin.threadTurnId, connectionId: origin.connectionId || "codex", model: origin.model } : undefined;
+    const origin = parent ? parentTurns[parentBoundary] : fromAnswer ? base.find(t => t.id === input.selection.turnId) : base.at(-1);
+    const parentSeed = parent?.readingSeed || parentContext?.readingSeed;
+    const readingSeed = parent
+      ? discussionCheckpoint(this.store, { ...parent, courseId, documentId: doc.id, readingSeed: parentSeed }, this.turns(parent.id), "reading", fromAnswer ? input.selection.turnId : undefined) || parentSeed
+      : conversation
+        ? discussionCheckpoint(this.store, conversation, base, "conversation", fromAnswer ? input.selection.turnId : undefined) || conversation.readingSeed || this.root?.(courseId, doc.id) || resolveReadingSeed(this.store, courseId, doc.id)
+        : this.root?.(courseId, doc.id) || resolveReadingSeed(this.store, courseId, doc.id);
+    const forkFrom = origin?.runtimeThreadId && origin.threadTurnId && origin.model ? { threadId: origin.runtimeThreadId, turnId: origin.threadTurnId, connectionId: origin.connectionId || "codex", model: origin.model, contextVersion: origin.contextVersion } : undefined;
     const context: ContextSnapshot = {
       id: randomUUID(),
       readingSeed,
@@ -188,7 +167,7 @@ export class ReadingService {
     session.contextTitle = course?.name || context.title;
     session.sourceCount = context.documentIds.length;
     session.draft = input.selection.text
-      ? `请解释“${input.selection.text.slice(0, 5000)}”。`
+      ? `请解释“${input.selection.text}”。`
       : "请解释这个框选区域。";
     this.store.transaction(() => {
       this.store.put("context", context);
@@ -202,9 +181,15 @@ export class ReadingService {
     patch: Partial<Pick<ReadingSession, "draft" | "layout" | "settings">>,
   ) {
     const s = this.get(id);
-    const next = this.store.put("reading", { ...s, ...patch });
+    const next = this.store.put("reading", { ...s, ...patch, revision: (s.revision ?? 0) + 1 });
     this.notify();
     return next;
+  }
+  updateRuntime(id: string, changes: Partial<Pick<ReadingSession, "threadId" | "readingSeed">>) {
+    const current = this.store.get<ReadingSession>("reading", id);
+    // Generation can finish after a layout edit or after the window was closed.
+    // Merge only runtime fields into the current record; never restore a snapshot.
+    if (current) return this.store.put("reading", {...current, ...changes});
   }
   ask(id: string, question: string, requestId: string) {
     const s = this.get(id),
@@ -314,7 +299,7 @@ export class ReadingService {
       documentName: s.selection.documentName,
       courseId: context.courseId,
       title: s.title,
-      readingSeed: structuredClone(s.readingSeed),
+      readingSeed: discussionCheckpoint(this.store, { ...s, courseId: context.courseId, documentId: s.selection.documentId }, this.turns(id), "reading") || structuredClone(s.readingSeed),
       seedContextId: seed.id,
       createdAt: now,
       updatedAt: now,

@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import type { Reader } from "./useReader.ts";
 import type { ReadingWindows } from "./useReadingWindows.ts";
 import { api } from "./api.ts";
 import type { Course } from "../shared/types.ts";
 import { Icon } from "./controls.tsx";
 import { CourseImports } from "./CourseImports.tsx";
-import { chapterName } from "../shared/learning.ts";
+import { chapterName, courseSections } from "../shared/learning.ts";
 import { connectFolder } from "./Onboarding.tsx";
+import type { MaterialContext } from "../shared/materials.ts";
+import { MaterialNote } from "./MaterialNote.tsx";
 export function MaterialsWorkspace({
   r,
   windows: w,
@@ -23,6 +25,9 @@ export function MaterialsWorkspace({
     [message, setMessage] = useState("");
   const [paths, setPaths] = useState<string[]>([]);
   const [query, setQuery] = useState(""), [groupName, setGroupName] = useState("");
+  const [dragged, setDragged] = useState<{ courseId: string; id: string }>(), [dropTarget, setDropTarget] = useState<{ id: string; after: boolean }>();
+  const [contexts, setContexts] = useState<MaterialContext[]>([]);
+  useEffect(() => { let active = true; api<MaterialContext[]>(`/material-contexts?courseId=${encodeURIComponent(tab === "课程" ? selected : "")}`).then(value => { if (active) setContexts(value); }).catch(e => { if (active) setMessage(e.message); }); return () => { active = false; }; }, [selected, tab, r.documents.map(d => `${d.id}:${d.indexStatus}`).join(",")]);
   const [impact, setImpact] = useState<{
       id: string;
       name: string;
@@ -122,6 +127,16 @@ export function MaterialsWorkspace({
     return !query.trim() || `${doc?.name || ""} ${doc ? chapterName(course, doc) : ""}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   };
   const visibleIds = course?.documentIds.filter(matches) || [];
+  const sections = course ? courseSections(course) : [];
+  const orderedIds = sections.flatMap(section => section.documentIds);
+  const moveChapter = async (id: string, target: string, after = false) => {
+    if (!course || id === target) return;
+    const group = sections.find(section => section.documentIds.includes(id));
+    if (!group?.documentIds.includes(target)) return;
+    const ids = course.documentIds.filter(value => value !== id);
+    ids.splice(ids.indexOf(target) + Number(after), 0, id);
+    await patchCourse({ documentIds: ids, documentOrder: "manual" });
+  };
   return (
     <main className="workspace-page materials-page" aria-busy={busy}>
       <header className="page-heading">
@@ -164,14 +179,23 @@ export function MaterialsWorkspace({
                 <h3>课程章节</h3>
                 <span>已导入 {course.documentIds.length} 份 · 勾选的 {course.selectedDocumentIds.length} 份参与课程问答</span>
               </div>
+              {!!course.documentIds.length && <div className="course-order-tools"><label>章节排序<select aria-label="章节排序" value={course.documentOrder || "manual"} disabled={busy} onChange={e => void perform(() => patchCourse({ documentOrder: e.target.value as Course["documentOrder"] }))}><option value="filename">按文件名（数字顺序）</option><option value="manual">自定义顺序</option></select></label><span>{query.trim() ? "清空搜索后可调整顺序" : `拖动左侧把手，或点击上下箭头调整${course.groups?.length ? "分组内" : ""}顺序`}</span></div>}
               {!course.documentIds.length && <p className="muted">尚无可阅读的课件。绑定目录后，请在下方勾选文件并确认同步。</p>}
-              <details className="theme-manager"><summary>主题分组 · {(course.groups || []).length} 个</summary><div>{(course.groups || []).map((group, i) => <div className="theme-row" key={group.id}><input aria-label={`主题名称 ${group.name}`} defaultValue={group.name} maxLength={100} onBlur={e => { const name = e.target.value.trim(); if (name && name !== group.name) void perform(() => patchCourse({ groups: course.groups!.map(g => g.id === group.id ? { ...g, name } : g) })); }} /><small>{group.documentIds.length} 章</small><button disabled={!i || busy} aria-label={`上移主题 ${group.name}`} onClick={() => void perform(() => { const groups = [...course.groups!]; [groups[i - 1], groups[i]] = [groups[i], groups[i - 1]]; return patchCourse({ groups }); })}>↑</button><button disabled={busy} onClick={() => void perform(() => patchCourse({ groups: course.groups!.filter(g => g.id !== group.id) }))}>移除分组</button></div>)}</div><form onSubmit={e => { e.preventDefault(); if (groupName.trim()) void perform(async () => { await patchCourse({ groups: [...(course.groups || []), { id: crypto.randomUUID(), name: groupName.trim(), documentIds: [] }] }); setGroupName(""); }); }}><input aria-label="新主题名称" value={groupName} maxLength={100} onChange={e => setGroupName(e.target.value)} placeholder="例如：基础概念" /><button disabled={busy || !groupName.trim()}>添加主题</button></form><p className="muted">在章节的更多操作中分配主题。移除分组后，章节仍留在课程中。</p></details>
-              {course.documentIds.map((id, index) => {
+              <details className="theme-manager"><summary>主题分组 · {(course.groups || []).length} 个</summary><div>{(course.groups || []).map((group, i) => <div className="theme-row" key={group.id}><input aria-label={`主题名称 ${group.name}`} defaultValue={group.name} onBlur={e => { const name = e.target.value.trim(); if (name && name !== group.name) void perform(() => patchCourse({ groups: course.groups!.map(g => g.id === group.id ? { ...g, name } : g) })); }} /><small>{group.documentIds.length} 章</small><button disabled={!i || busy} aria-label={`上移主题 ${group.name}`} onClick={() => void perform(() => { const groups = [...course.groups!]; [groups[i - 1], groups[i]] = [groups[i], groups[i - 1]]; return patchCourse({ groups }); })}>↑</button><button disabled={busy} onClick={() => void perform(() => patchCourse({ groups: course.groups!.filter(g => g.id !== group.id) }))}>移除分组</button></div>)}</div><form onSubmit={e => { e.preventDefault(); if (groupName.trim()) void perform(async () => { await patchCourse({ groups: [...(course.groups || []), { id: crypto.randomUUID(), name: groupName.trim(), documentIds: [] }] }); setGroupName(""); }); }}><input aria-label="新主题名称" value={groupName} onChange={e => setGroupName(e.target.value)} placeholder="例如：基础概念" /><button disabled={busy || !groupName.trim()}>添加主题</button></form><p className="muted">在章节的更多操作中分配主题。移除分组后，章节仍留在课程中。</p></details>
+              {orderedIds.map(id => {
                 const doc = r.documents.find((d) => d.id === id);
                 if (!matches(id)) return null;
+                const section = sections.find(s => s.documentIds.includes(id))!;
+                const index = section.documentIds.indexOf(id), movable = !busy && !query.trim();
+                const canDrop = movable && dragged?.courseId === course.id && dragged.id !== id && section.documentIds.includes(dragged.id);
                 return (
-                  <div className="course-source" key={id}>
-                    <label>
+                  <Fragment key={id}>
+                  {!!course.groups?.length && section.documentIds.filter(matches)[0] === id && <h4 className="course-source-group">{section.name}</h4>}
+                  <div className={`course-source${dragged?.courseId === course.id && dragged.id === id ? " is-dragging" : ""}${canDrop && dropTarget?.id === id ? dropTarget.after ? " drop-after" : " drop-before" : ""}`}
+                    onDragOver={e => { if (!canDrop) return; e.preventDefault(); e.dataTransfer.dropEffect = "move"; const rect = e.currentTarget.getBoundingClientRect(); setDropTarget({ id, after: e.clientY > rect.top + rect.height / 2 }); }}
+                    onDrop={e => { if (!canDrop || !dragged) return; e.preventDefault(); const rect = e.currentTarget.getBoundingClientRect(), after = e.clientY > rect.top + rect.height / 2; void perform(() => moveChapter(dragged.id, id, after)); setDragged(undefined); setDropTarget(undefined); }}>
+                    <button className="course-drag-handle" draggable={movable} disabled={!movable} aria-label={`拖动排序 ${doc?.name || "课件"}`} title="拖动调整章节顺序" onDragStart={e => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("application/x-lecture-chapter", id); setDragged({ courseId: course.id, id }); }} onDragEnd={() => { setDragged(undefined); setDropTarget(undefined); }}><Icon name="grip" size={16} /></button>
+                    <div className="course-source-main"><label>
                       <input
                         type="checkbox"
                         aria-label={`知识来源 ${doc?.name || id}`}
@@ -199,36 +223,17 @@ export function MaterialsWorkspace({
                         </small>
                       </span>
                     </label>
-                    <button
+                        {contexts.find(c => c.documentId === id) && <MaterialNote key={`${selected}:${id}`} context={contexts.find(c => c.documentId === id)!} name={doc?.name || "资料"} onSave={() => { void r.refreshCourses(); }} />}
+                    </div><div className="course-move-buttons" role="group" aria-label={`调整顺序 ${doc?.name || "课件"}`}><button title="上移章节" aria-label={`上移 ${doc?.name}`} disabled={!movable || index === 0} onClick={() => void perform(() => moveChapter(id, section.documentIds[index - 1]))}><Icon name="up" size={16} /></button><button title="下移章节" aria-label={`下移 ${doc?.name}`} disabled={!movable || index === section.documentIds.length - 1} onClick={() => void perform(() => moveChapter(id, section.documentIds[index + 1], true))}><Icon name="down" size={16} /></button></div><button
                       disabled={!doc}
                       aria-label={`打开 ${doc?.name || "课件"}`}
-                      onClick={() => { r.setDocId(id); r.setWorkspaceView("reading"); }}
+                      onClick={() => { r.openDocument(id); r.setWorkspaceView("reading"); }}
                     >打开</button>
                     <details className="popover chapter-more"><summary aria-label={`更多操作 ${doc?.name}`}><Icon name="more" size={18} /></summary><div className="popover-panel">
-                    <label>章节显示名<input aria-label={`章节显示名 ${doc?.name}`} defaultValue={doc ? chapterName(course, doc) : ""} maxLength={200} onBlur={e => { const name = e.target.value.trim(); if (name && name !== chapterName(course, doc!)) void perform(() => patchCourse({ displayNames: { ...course.displayNames, [id]: name } })); }} /></label>
+                    <label>章节显示名<input aria-label={`章节显示名 ${doc?.name}`} defaultValue={doc ? chapterName(course, doc) : ""} onBlur={e => { const name = e.target.value.trim(); if (name && name !== chapterName(course, doc!)) void perform(() => patchCourse({ displayNames: { ...course.displayNames, [id]: name } })); }} /></label>
                     <label>主题<select aria-label={`章节主题 ${doc?.name}`} value={course.groups?.find(g => g.documentIds.includes(id))?.id || ""} disabled={busy} onChange={e => { const groupId = e.target.value; void perform(() => patchCourse({ groups: (course.groups || []).map(g => ({ ...g, documentIds: g.id === groupId ? [...new Set([...g.documentIds, id])] : g.documentIds.filter(x => x !== id) })) })); }}><option value="">未分组</option>{course.groups?.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select></label>
-                    <button
-                      title="上移章节"
-                      aria-label={`上移 ${doc?.name}`}
-                      disabled={!index || busy}
-                      onClick={() =>
-                        void perform(async () => {
-                          const ids = [...course.documentIds];
-                          [ids[index - 1], ids[index]] = [
-                            ids[index],
-                            ids[index - 1],
-                          ];
-                          await patchCourse({
-                            documentIds: ids,
-                            selectedDocumentIds: ids.filter((x) =>
-                              course.selectedDocumentIds.includes(x),
-                            ),
-                          });
-                        })
-                      }
-                    >
-                      上移章节
-                    </button>
+                    <button disabled={!movable || index === 0} onClick={() => void perform(() => moveChapter(id, section.documentIds[0]))}>移到最前</button>
+                    <button disabled={!movable || index === section.documentIds.length - 1} onClick={() => void perform(() => moveChapter(id, section.documentIds.at(-1)!, true))}>移到最后</button>
                     <button
                       title="从课程移除，保留应用内课件"
                       disabled={busy}
@@ -250,6 +255,7 @@ export function MaterialsWorkspace({
                     </button>
                     </div></details>
                   </div>
+                  </Fragment>
                 );
               })}
               <select
@@ -459,7 +465,7 @@ export function MaterialsWorkspace({
                     });
                     if (!course?.documentIds.includes(doc.id))
                       r.setCourseId("");
-                    r.setDocId(doc.id);
+                    r.openDocument(doc.id);
                     await r.refreshDocs();
                     onClose();
                   })
@@ -471,6 +477,7 @@ export function MaterialsWorkspace({
                   {doc.hiddenRecent ? " · 不在最近列表" : ""}
                 </small>
               </button>
+              {contexts.find(c => c.documentId === doc.id) && <MaterialNote key={`independent:${doc.id}`} context={contexts.find(c => c.documentId === doc.id)!} name={doc.name} onSave={() => {}} />}
               <details className="popover"><summary aria-label={`资料操作 ${doc.name}`}><Icon name="more" size={18} /></summary><div className="popover-panel"><button
                 disabled={doc.hiddenRecent || busy}
                 onClick={() =>

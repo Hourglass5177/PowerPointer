@@ -11,7 +11,7 @@ export function tokenize(text: string): string[] {
 export function search(
   pages: { page: number; text: string }[],
   query: string,
-  limit = 6,
+  limit = Infinity,
 ) {
   const docs = pages.map((p) => ({ ...p, tokens: tokenize(p.text) })),
     q = [...new Set(tokenize(query))];

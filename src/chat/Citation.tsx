@@ -9,29 +9,32 @@ import { createPortal } from "react-dom";
 import type { Source, Rect } from "../../shared/types.ts";
 import { renderUrl } from "../api.ts";
 export function Citation({
-  source,
+  source: initialSource,
+  sources,
   children,
   navigate,
 }: {
   source: Source;
+  sources?: Source[];
   children?: ReactNode;
   navigate: (n: number, documentId?: string, rect?: Rect, rects?: Rect[]) => void;
 }) {
+  const [selectedPage, setSelectedPage] = useState(initialSource.page);
+  const source = sources?.find(s => s.page === selectedPage) || initialSource;
   const [open, setOpen] = useState(false),
     [position, setPosition] = useState({ left: 0, top: 0 });
   const ref = useRef<HTMLButtonElement>(null),
-    timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const show = () => {
-    clearTimeout(timer.current);
-    setOpen(true);
-  };
-  const hide = () => {
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => setOpen(false), 160);
-  };
-  useEffect(() => () => clearTimeout(timer.current), []);
+    previewRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
+    const closeOutside = (e: Event) => {
+      if (
+        e.target instanceof Node &&
+        !ref.current?.contains(e.target) &&
+        !previewRef.current?.contains(e.target)
+      )
+        setOpen(false);
+    };
     const close = (e: Event) => {
       if (
         e.type === "keydown" &&
@@ -53,9 +56,13 @@ export function Citation({
     };
     window.addEventListener("resize", close);
     window.addEventListener("keydown", close, true);
+    document.addEventListener("pointerdown", closeOutside, true);
+    document.addEventListener("focusin", closeOutside);
     return () => {
       window.removeEventListener("resize", close);
       window.removeEventListener("keydown", close, true);
+      document.removeEventListener("pointerdown", closeOutside, true);
+      document.removeEventListener("focusin", closeOutside);
     };
   }, [open]);
   useLayoutEffect(() => {
@@ -71,23 +78,11 @@ export function Citation({
       <button
         ref={ref}
         className="citation-v2"
-        aria-label={`查看第 ${source.page} 页来源`}
+        aria-label={sources ? `查看 ${initialSource.documentName || "课件"} 来源，共 ${sources.length} 页` : `查看第 ${source.page} 页来源`}
         aria-expanded={open}
-        onMouseEnter={show}
-        onMouseLeave={hide}
-        onFocus={show}
-        onBlur={hide}
-        onClick={() => {
-          if (matchMedia("(pointer: coarse)").matches) show();
-          else {
-            setOpen(false);
-            if (!source.deleted)
-              navigate(source.page, source.documentId, source.rect, source.rects);
-            else show();
-          }
-        }}
+        onClick={() => setOpen((value) => !value)}
       >
-        {source.deleted
+        {sources ? children : source.deleted
           ? "来源已删除"
           : children ||
             `${source.documentName ? source.documentName + " · " : ""}第 ${source.page} 页`}
@@ -95,14 +90,11 @@ export function Citation({
       {open &&
         createPortal(
           <div
+            ref={previewRef}
             className="citation-preview"
             role="region"
             aria-label={`第 ${source.page} 页来源预览`}
             style={position}
-            onMouseEnter={show}
-            onMouseLeave={hide}
-            onFocus={show}
-            onBlur={hide}
           >
             <div className="citation-preview-head">
               <strong>
@@ -113,6 +105,14 @@ export function Citation({
                 ×
               </button>
             </div>
+            {sources && sources.length > 1 && (
+              <label className="source-page-picker">
+                来源页码
+                <select aria-label="选择来源页码" value={source.page} onChange={e => setSelectedPage(Number(e.target.value))}>
+                  {sources.map(s => <option key={s.page} value={s.page}>第 {s.page} 页</option>)}
+                </select>
+              </label>
+            )}
             {!source.deleted && (
               <img
                 src={renderUrl(

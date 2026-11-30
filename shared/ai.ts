@@ -19,7 +19,24 @@ export interface AIConnection {
   createdAt: string;
   updatedAt: string;
 }
-export interface ConnectionStatus {
+export type CodexDiscoverySource = "manual" | "environment" | "path" | "npm" | "desktop" | "windows" | "legacy";
+export type CodexFailureStage = "discovery" | "startup" | "compatibility" | "authentication" | "connection";
+export interface CodexAttempt {
+  path: string;
+  source: CodexDiscoverySource;
+  version?: string;
+  stage: CodexFailureStage;
+  message: string;
+  exitCode?: number | null;
+}
+export interface CodexDiagnostics {
+  discoveryMode?: "automatic" | "manual";
+  executablePath?: string;
+  discoverySource?: CodexDiscoverySource;
+  failureStage?: CodexFailureStage;
+  attempts?: CodexAttempt[];
+}
+export interface ConnectionStatus extends CodexDiagnostics {
   id: string;
   authenticated: boolean;
   error?: string;
@@ -120,10 +137,10 @@ export interface ResearchRun {
   sources: Source[];
   artifactIds: string[];
   calls: number;
-  callLimit: number;
+  callLimit: number | null;
   elapsedMs: number;
   startedAt?: string;
-  timeLimitMs: number;
+  timeLimitMs?: number; // Legacy saved records only; generation has no elapsed-time cutoff.
   checkpoint?: string;
   error?: string;
   pendingTool?: { id: string; name: string; arguments: Record<string, unknown> };
@@ -158,6 +175,7 @@ export interface ExternalTool {
   readOnly: boolean;
 }
 export interface MCPConnection {
+  timeoutMs?: number | null;
   id: string;
   name: string;
   url: string;
@@ -187,6 +205,7 @@ export function modelEfforts(model?: EffortModel) {
   return [...new Set([...model.supportedReasoningEfforts.map(e => e.reasoningEffort.trim()), model.defaultReasoningEffort?.trim()])].filter(Boolean) as string[];
 }
 export function defaultEffort(model?: EffortModel) {
+  if (modelEfforts(model).includes("high")) return "high";
   const effort = model?.defaultReasoningEffort?.trim() || "";
   return modelEfforts(model).includes(effort) ? effort : "";
 }
@@ -217,3 +236,6 @@ export function builtinAssistants(): AssistantProfile[] {
     ["practice", "复习出题", "根据已选资料出题，帮助主动回忆。", "围绕资料中的核心概念与易错点设计题目，标注依据。先呈现题目，再给参考答案与解释，避免只考记忆。"],
   ].map(([id, name, description, prompt]) => ({ id, name, description, prompt, style: "中文，简洁清楚；公式使用 LaTeX，引用真实来源。", settings: {}, scope: "full", tools: ["course", "notes", "web", "artifacts"], mcpToolIds: [], builtin: true, updatedAt: "2026-10-23T00:00:00.000Z" }));
 }
+
+export const effortNames: Record<string, string> = { none: "不额外思考", minimal: "最低", low: "轻度", medium: "中", high: "高", xhigh: "极高", max: "最高", ultra: "Ultra" };
+export const effortLabel = (value: string) => effortNames[value] || value;

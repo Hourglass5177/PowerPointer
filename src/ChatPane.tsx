@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import type { Reader } from "./useReader.ts";
 import { ChatHeader } from "./chat/ChatHeader.tsx";
 import { ChatMessage } from "./chat/ChatMessage.tsx";
@@ -117,14 +117,14 @@ export function ChatPane({ r, onClose, expanded = false, onExpand }: { r: Reader
       document.querySelector(".chat-expanded .chat-title") as HTMLElement
     )?.focus();
   }, [expanded]);
-  const navigate = (page: number, documentId?: string, rect?: Rect) => {
+  const navigate = useCallback((page: number, documentId?: string, rect?: Rect) => {
     if (expanded) expand(false);
     r.navigateSource(page, documentId, rect);
     if (window.innerWidth < 900) onClose();
     requestAnimationFrame(() =>
       (document.querySelector(".reader-surface") as HTMLElement)?.focus(),
     );
-  };
+  }, [expanded, r.docId, r.documents, onClose]);
   return (
     <section
       className={`chat chat-v2 ${expanded ? "chat-expanded" : ""}`}
@@ -173,7 +173,7 @@ export function ChatPane({ r, onClose, expanded = false, onExpand }: { r: Reader
           }}
         >
           <div className="chat-content" ref={content}>
-            {!r.conversationId ? (
+            {r.conversationsLoading ? (
               <div className="chat-empty-v2">正在打开会话…</div>
             ) : !r.turns.length ? (
               <div className="chat-empty-v2">

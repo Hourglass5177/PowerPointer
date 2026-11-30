@@ -1,3 +1,4 @@
+import { AILimitReached } from "../shared/ai-policy.ts";
 import type { Store } from "./store.ts";
 import type { CourseService } from "./courses.ts";
 import type { AISettings, KnowledgeReadSession, KnowledgeRevision, Source } from "../shared/types.ts";
@@ -7,12 +8,12 @@ import { createReadingSession, sameSources, restoreReadingProgress } from "./kno
 import { citedSources } from "../shared/chat.ts";
 
 export interface PagePart { page: number; text: string; part: number; parts: number }
-export function readingBatches(pages: { page: number; text: string }[], maxPages = 6, maxCharacters = 24000): PagePart[][] {
+export function readingBatches(pages: { page: number; text: string }[], maxPages = Infinity, maxCharacters = Infinity): PagePart[][] {
   const batches: PagePart[][] = []; let batch: PagePart[] = [], size = 0;
   for (const p of pages) {
     const parts = Math.max(1, Math.ceil(p.text.length / maxCharacters));
     for (let part = 0; part < parts; part++) {
-      const text = p.text.slice(part * maxCharacters, (part + 1) * maxCharacters);
+      const text = Number.isFinite(maxCharacters) ? p.text.slice(part * maxCharacters, (part + 1) * maxCharacters) : p.text;
       if (batch.length && (batch.length >= maxPages || size + text.length > maxCharacters)) { batches.push(batch); batch = []; size = 0; }
       batch.push({ page: p.page, text, part, parts }); size += text.length;
     }
@@ -45,7 +46,7 @@ export class ContinuousKnowledgeReader {
           const chunks = readingBatches([{ page: 1, text: `${outline}\n${opening}` }], 1);
           for (const [index, chunk] of chunks.entries()) await engine.read(root.id, { key: `preview:${documentId}:${index}`, prompt: `为课程《${course.name}》建立初步框架。课件顺序：${JSON.stringify(ids.map(d => this.store.document(d)?.name))}。当前预览《${doc.name}》，共${doc.pages}页。这里只看目录及开头，不代表读完整章。简短记录可能的主题及待确认联系，不作确定推断。`, sources: chunk.map(p => source(documentId, p)) }, signal);
         }
-        const framework = await engine.read(root.id, { key: "framework", prompt: "根据以上目录与开头预览建立课程初步框架、可能的学习顺序与待确认关系，控制在800字内。明确这是初步框架，尚未完整阅读。保留来源链接。" }, signal);
+        const framework = await engine.read(root.id, { key: "framework", prompt: "根据以上目录与开头预览建立课程初步框架、可能的学习顺序与待确认关系，按需要完整说明。明确这是初步框架，尚未完整阅读。保留来源链接。" }, signal);
         r = get(); r.framework = framework.answer; r.frameworkSources = session(root.id).turns.flatMap(t => t.sources); this.save(r, true);
       }
       r = get(); root = session(r.courseSessionId!);
@@ -65,7 +66,7 @@ export class ContinuousKnowledgeReader {
         if (r.mode !== "overview" && chapter.sessionId) {
           r.phase = "reading"; r.activeDocumentId = documentId; chapter.state = "reading"; chapter.error = undefined; this.save(r, true);
           const texts = new Map(this.store.pages(documentId).map(p => [p.page, p.text]));
-          const plan = this.store.get<{ id: string; batches: PagePart[][] }>("knowledgeBatchPlan", chapter.sessionId) || this.store.put("knowledgeBatchPlan", { id: chapter.sessionId, batches: readingBatches(Array.from({ length: doc.pages }, (_, i) => ({ page: i + 1, text: texts.get(i + 1) || "" }))) });
+          const plan = this.store.get<{ id: string; batches: PagePart[][] }>("knowledgeBatchPlan", chapter.sessionId) || this.store.put("knowledgeBatchPlan", { id: chapter.sessionId, batches: readingBatches(Array.from({ length: doc.pages }, (_, i) => ({ page: i + 1, text: texts.get(i + 1) || "" })), r.settings.execution?.batchPages || Infinity, (await engine.capacity?.(r.settings) || Infinity) * 2) });
           const batches = plan.batches;
           const readBatch = async (batch: PagePart[], key: string): Promise<void> => {
             let latest = get(); latest.activePages = [...new Set(batch.map(p => p.page))]; this.save(latest);
@@ -81,7 +82,7 @@ export class ContinuousKnowledgeReader {
                 this.store.put("knowledgeBatchSplit", { id: splitId, children });
                 await readBatch(children[0], `${key}:a`); await readBatch(children[1], `${key}:b`);
               }
-              else if (oversized.test(String(e)) && batch[0].text.length > 1000) {
+              else if (oversized.test(String(e)) && batch[0].text.length > 1) {
                 const p = batch[0], half = Math.ceil(p.text.length / 2);
                 const children = [[{ ...p, text: p.text.slice(0, half), part: 0, parts: 2 }], [{ ...p, text: p.text.slice(half) }]];
                 this.store.put("knowledgeBatchSplit", { id: splitId, children });
@@ -94,12 +95,12 @@ export class ContinuousKnowledgeReader {
           try {
             for (const [i, batch] of batches.entries()) await readBatch(batch, `batch:${i}`);
             r = get(); chapter = r.chapters.find(c => c.documentId === documentId)!; chapter.state = "summarizing"; r.phase = "chapter"; this.save(r, true);
-            const result = await engine.read(chapter.sessionId!, { key: "chapter", prompt: "基于本章连续阅读记录整理完整章节成果：知识结构、核心术语（保留英文别名）、必要公式、图表结论、易混淆点及与课程背景的联系。保留原有来源链接与待确认项，控制在1200字内。" }, signal);
+            const result = await engine.read(chapter.sessionId!, { key: "chapter", prompt: "基于本章连续阅读记录整理完整章节成果：知识结构、核心术语（保留英文别名）、必要公式、图表结论、易混淆点及与课程背景的联系。保留原有来源链接与待确认项，按需要完整说明。" }, signal);
             r = get(); chapter = r.chapters.find(c => c.documentId === documentId)!;
             chapter.summary = result.answer; chapter.state = "completed"; chapter.completed = doc.pages; chapter.summaryCompleted = doc.pages; chapter.failed = 0; chapter.updatedAt = new Date().toISOString(); chapter.checkpoint = session(chapter.sessionId!).checkpoint;
             chapter.sources = [...new Map(session(chapter.sessionId!).turns.flatMap(t => t.sources).map(s => [s.id, s])).values()]; this.save(r, true);
           } catch (e) {
-            signal.throwIfAborted(); r = get(); chapter = r.chapters.find(c => c.documentId === documentId)!; chapter.state = "failed"; chapter.error = String(e);
+            signal.throwIfAborted(); if (e instanceof AILimitReached) throw e; r = get(); chapter = r.chapters.find(c => c.documentId === documentId)!; chapter.state = "failed"; chapter.error = String(e);
             for (const page of r.activePages || []) if (!r.pages.some(p => p.documentId === documentId && p.page === page && p.state === "completed")) {
               r.pages = r.pages.filter(p => p.documentId !== documentId || p.page !== page);
               r.pages.push({ documentId, page, state: "failed", error: String(e), sources: [] });
@@ -113,7 +114,7 @@ export class ContinuousKnowledgeReader {
           const currentRoot = session(r.courseSessionId!);
           const priorChapter = currentRoot.chapterResults?.find(c => c.documentId === documentId);
           const cachedSummary = r.mode !== "overview" && priorChapter?.summary === chapter.summary && priorChapter.summaryCompleted === chapter.summaryCompleted ? currentRoot.turns.findLast(t => t.key.startsWith("integrate:") && t.state === "completed")?.answer : undefined;
-          const result = cachedSummary ? { answer: cachedSummary } : await engine.read(r.courseSessionId!, { key: `integrate:${id}:${documentId}`, prompt: `更新课程成果。以下是《${doc.name}》当前章节成果，替换此前同章结论，保留其他已读章节；形成当前课程知识结构、概念联系、先修知识与学习顺序。不要把未读章节写成已读，控制在1200字内。保留引用。\n${chapter.summary}`, sources: citedSources(chapter.summary, new Map((chapter.sources || []).map(s => [s.id, s]))).map(s => ({ ...s, image: false, text: s.text.slice(0, 1000) })) }, signal);
+          const result = cachedSummary ? { answer: cachedSummary } : await engine.read(r.courseSessionId!, { key: `integrate:${id}:${documentId}`, prompt: `更新课程成果。以下是《${doc.name}》当前章节成果，替换此前同章结论，保留其他已读章节；形成当前课程知识结构、概念联系、先修知识与学习顺序。不要把未读章节写成已读，按需要完整说明。保留引用。\n${chapter.summary}`, sources: citedSources(chapter.summary, new Map((chapter.sources || []).map(s => [s.id, s]))).map(s => ({ ...s, image: false, text: s.text })) }, signal);
           r = get(); r.summary = result.answer; r.summaryUpdatedAt = new Date().toISOString();
           root = session(r.courseSessionId!); root.chapterResults = [...(root.chapterResults || []).filter(c => c.documentId !== documentId), structuredClone(chapter)];
           root.checkpoint!.completed = root.chapterResults.reduce((n, c) => n + (c.summaryCompleted || 0), 0); this.store.put("knowledgeSession", root);
@@ -125,7 +126,7 @@ export class ContinuousKnowledgeReader {
       this.courses.save({ ...this.courses.get(r.courseId), knowledgeRevisionId: r.id, knowledgeStale: !sameSources(this.courses.get(r.courseId).selectedDocumentIds, ids) });
     } catch (e) {
       const r = this.store.get<KnowledgeRevision>("knowledge", id);
-      if (r) this.save({ ...restoreReadingProgress(this.store, r), state: signal.aborted ? "paused" : "failed", error: signal.aborted ? undefined : String(e), chapters: r.chapters.map(c => ["reading", "summarizing"].includes(c.state || "") ? { ...c, state: signal.aborted ? "paused" : "failed" } : c) }, true);
+      if (r) this.save({ ...restoreReadingProgress(this.store, r), state: signal.aborted || e instanceof AILimitReached ? "paused" : "failed", error: signal.aborted ? undefined : String(e), chapters: r.chapters.map(c => ["reading", "summarizing"].includes(c.state || "") ? { ...c, state: signal.aborted || e instanceof AILimitReached ? "paused" : "failed" } : c) }, true);
     } finally { await engine.close(); }
   }
 }

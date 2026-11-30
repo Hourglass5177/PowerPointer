@@ -1,10 +1,46 @@
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, existsSync } from "node:fs";
 import path from "node:path";
-import type { Document, Conversation, Turn, LearningNote, KnowledgeRevision } from "../shared/types.ts";
-import { tokenize } from "./search.ts";
+import type { Source, Document, Conversation, Turn, LearningNote, KnowledgeRevision } from "../shared/types.ts";
+import { tokenize, search } from "./search.ts";
 export class Store {
   db: DatabaseSync;
+  private sourceIndex?: Map<string, Source>;
+  private collectSources(value: any) {
+    if (!value || typeof value !== "object") return;
+    if (typeof value.id === "string" && typeof value.documentId === "string" && Number.isInteger(value.page) && typeof value.text === "string") this.sourceIndex?.set(value.id, value);
+    for (const child of Object.values(value)) if (child && typeof child === "object") this.collectSources(child);
+  }
+  restoreSources(turn: Turn): Turn {
+    if (!turn.answer || !turn.snapshot) return turn;
+    const links = [...turn.answer.matchAll(/\]\(source:([^\s)]+)\)/g)].map(m => m[1]);
+    const known = new Set([...turn.snapshot.sources, ...(turn.toolSources || [])].map(s => s.id));
+    const missing = links.filter(id => !known.has(id));
+    if (!missing.length) return turn;
+    if (!this.sourceIndex) {
+      this.sourceIndex = new Map();
+      for (const row of this.db.prepare("SELECT body FROM records WHERE kind IN ('turn','readingTurn','knowledge','knowledgeSession','context')").all() as {body:string}[]) this.collectSources(JSON.parse(row.body));
+    }
+    const allowed = turn.snapshot.documentIds || [turn.snapshot.documentId];
+    // A tool-generated page reference can be recovered even when its source object
+    // was omitted: require an unambiguous allowed document and the exact text hash.
+    for (const id of missing) {
+      if (this.sourceIndex.has(id)) continue;
+      const match = /^course-([a-f0-9]{12})-p([1-9]\d*)-([a-f0-9]{8})$/.exec(id);
+      if (!match) continue;
+      const candidates = allowed.filter(documentId => documentId.startsWith(match[1]));
+      if (candidates.length !== 1) continue;
+      const document = this.document(candidates[0]), page = Number(match[2]);
+      if (!document || page > document.pages) continue;
+      const row = this.db.prepare("SELECT text FROM pages WHERE doc=? AND page=?").get(document.id, page) as {text: string} | undefined;
+      if (!row || createHash("sha256").update(row.text).digest("hex").slice(0, 8) !== match[3]) continue;
+      this.sourceIndex.set(id, {id, documentId: document.id, documentName: document.name, page, text: row.text, image: false});
+    }
+    const recovered = [...new Set(missing)].map(id => this.sourceIndex!.get(id)).filter((s): s is Source => !!s && allowed.includes(s.documentId));
+    if (!recovered.length) return turn;
+    return {...turn, toolSources:[...(turn.toolSources || []), ...recovered.map(s => ({...s, deleted: !this.document(s.documentId) || s.deleted}))]};
+  }
   private transactionDepth = 0;
   constructor(public dir: string) {
     mkdirSync(dir, { recursive: true });
@@ -88,6 +124,7 @@ export class Store {
         "INSERT INTO records(kind,id,body) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
       )
       .run(kind, obj.id, JSON.stringify(obj));
+    if (this.sourceIndex) this.collectSources(obj);
     return obj;
   }
   remove(kind: string, id: string) {
@@ -108,26 +145,9 @@ export class Store {
       this.transactionDepth--;
     }
   }
-  searchDocuments(documentIds: string[], query: string, limit = 8) {
-    const tokens = [...new Set(tokenize(query))].slice(0, 60);
-    if (!documentIds.length || !tokens.length) return [];
-    // Every MATCH token is quoted; user prose never becomes FTS query syntax.
-    const match = tokens
-      .map((t) => '"' + t.replaceAll('"', '""') + '"')
-      .join(" OR ");
-    return this.db
-      .prepare(
-        `SELECT p.doc AS documentId,p.page,p.text,bm25(page_fts) AS rank
-      FROM page_fts JOIN pages p ON p.doc=page_fts.doc AND p.page=page_fts.page
-      WHERE page_fts MATCH ? AND page_fts.doc IN (${documentIds.map(() => "?").join(",")})
-      ORDER BY rank LIMIT ?`,
-      )
-      .all(match, ...documentIds, limit) as {
-      documentId: string;
-      page: number;
-      text: string;
-      rank: number;
-    }[];
+  searchDocuments(documentIds: string[], query: string, limit = Infinity) {
+    const pages = documentIds.flatMap(documentId => this.pages(documentId).map(p => ({ ...p, documentId })));
+    return search(pages.map((p, i) => ({ page: i, text: p.text })), query, limit).map(hit => ({ ...pages[hit.page], rank: -hit.score }));
   }
   removePages(id: string) {
     this.db.prepare("DELETE FROM pages WHERE doc=?").run(id);
@@ -147,7 +167,7 @@ export class Store {
       this.db
         .prepare("SELECT body FROM records WHERE kind='turn' AND json_extract(body,'$.conversationId')=? ORDER BY rowid")
         .all(conversationId) as { body: string }[]
-    ).map((r) => JSON.parse(r.body));
+    ).map((r) => this.restoreSources(JSON.parse(r.body)));
   }
   pages(doc: string) {
     return this.db

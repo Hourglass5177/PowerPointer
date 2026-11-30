@@ -4,6 +4,9 @@ import { Navigation } from "./Navigation.tsx";
 import { Icon } from "./controls.tsx";
 import { chapterName, courseSections, chapterStateLabels } from "../shared/learning.ts";
 import type { ReadingWindows } from "./useReadingWindows.ts";
+import type { Overview } from "./useOverview.ts";
+import { OverviewSources } from "./OverviewSources.tsx";
+import { useSelectedListScroll } from "./useSelectedListScroll.ts";
 
 export function WorkspaceSidebar({
   r,
@@ -11,12 +14,14 @@ export function WorkspaceSidebar({
   onSettings,
   onClose,
   progress = [],
+  overview,
 }: {
   r: Reader;
   onCreate: () => void;
   onSettings: () => void;
   onClose: () => void;
   progress?: ReadingWindows["knowledgeProgress"];
+  overview: Overview;
 }) {
   const [section, setSection] = useState<"files" | "pages">(() =>
     localStorage.getItem("pointer-sidebar-section") === "pages"
@@ -35,17 +40,21 @@ export function WorkspaceSidebar({
   };
   const chapterStates = new Map(progress.filter(p => p.courseId === r.courseId).flatMap(p => p.chapters || []).map(c => [c.documentId, c]));
   const sections = r.course ? courseSections(r.course) : [{ id: "recent", name: "最近阅读", documentIds: r.documents.filter(d => !d.hiddenRecent || d.id === r.docId).map(d => d.id) }];
+  const files = useSelectedListScroll(`${r.workspaceView}:${section}:${r.courseId}:${sections.map(s => s.documentIds.join(",")).join(";")}`);
   return (
-    <aside className="workspace-sidebar" aria-label="工作区导航">
+    <aside id="workspace-navigation" className={`workspace-sidebar${r.workspaceView === "overview" ? " overview-sidebar" : ""}`} aria-label="工作区导航">
       <div className="sidebar-brand">
         <Icon name="slides" size={20} />
         <span>Power Pointer</span>
         <button
           className="sidebar-close"
-          aria-label="收起导航"
+          aria-label="切换导航"
+          title="收起导航"
+          aria-expanded="true"
+          aria-controls="workspace-navigation"
           onClick={onClose}
         >
-          <Icon name="collapse" size={16} />
+          <Icon name="sidebar" size={19} />
         </button>
       </div>
       <details className="popover course-menu">
@@ -115,14 +124,14 @@ export function WorkspaceSidebar({
           {section === "pages" ? (
             <Navigation r={r} />
           ) : (
-            <div className="sidebar-files">
+            <div ref={files} className="sidebar-files">
               {sections.map(section => <div className="sidebar-chapter-group" key={section.id}><h3>{section.name}</h3>{section.documentIds.map(id => r.documents.find(d => d.id === id)).filter(d => !!d).map((d) => (
                   <button
                     key={d.id}
                     title={d.name}
                     aria-current={r.docId === d.id ? "page" : undefined}
                     onClick={() => {
-                      r.setDocId(d.id);
+                      r.openDocument(d.id);
                       if (window.innerWidth < 1200) onClose();
                     }}
                   >
@@ -136,6 +145,7 @@ export function WorkspaceSidebar({
           )}
         </div>
       )}
+      {r.workspaceView === "overview" && r.course && <OverviewSources r={r} overview={overview} onNavigate={() => { if (window.innerWidth < 1200) onClose(); }} />}
       <div className="sidebar-bottom">
         <button onClick={onSettings}>
           <Icon name="settings" size={17} />

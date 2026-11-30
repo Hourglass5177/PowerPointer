@@ -17,6 +17,7 @@ export async function api<T = any>(
       ...options.headers,
     },
   }).catch((e: unknown) => {
+    if (options.signal?.aborted) throw Error("已取消等待");
     // fetch reports an unreachable server only as a TypeError with an English message.
     if (e instanceof TypeError)
       throw Error("无法连接本地服务，请确认启动窗口仍在运行后重试");
@@ -24,10 +25,13 @@ export async function api<T = any>(
   });
   if (!r.ok) {
     let message = "请求失败";
+    let diagnostics: unknown;
     try {
-      message = (await r.json()).error;
+      const body = await r.json();
+      message = body.error || message;
+      diagnostics = body.diagnostics;
     } catch {}
-    throw Object.assign(Error(message), { status: r.status });
+    throw Object.assign(Error(message), { status: r.status, diagnostics });
   }
   return r.json();
 }
