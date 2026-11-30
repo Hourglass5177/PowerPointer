@@ -23,12 +23,14 @@
     "katex": "^0.16.22",
     "multer": "^2.0.2",
     "pdfjs-dist": "^5.4.149",
+    "playwright": "^1.55.0",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
     "react-markdown": "^10.1.0",
     "rehype-katex": "^7.0.1",
     "remark-gfm": "^4.0.1",
     "remark-math": "^6.0.0",
+    "ws": "^8.23.0",
     "zod": "^4.1.0"
   },
   "devDependencies": {
@@ -38,9 +40,9 @@
     "@types/node": "^24.0.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^5.0.0",
     "pdf-lib": "^1.17.1",
-    "playwright": "^1.55.0",
     "tsx": "^4.20.5",
     "typescript": "^5.9.2",
     "vite": "^7.1.0"
