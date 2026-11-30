@@ -4,9 +4,9 @@
 
 ## 打开课件 <!-- open -->
 
-启动 Power Pointer，在欢迎页选择「打开课件」，导入 PDF、PPT 或 PPTX。也可以拖入文件，或点击「体验示例」。
+启动 Power Pointer，在欢迎页选择「打开课件」，导入 PDF、PPT、Word、TXT 或 Markdown。也可以拖入文件，或点击「体验示例」。
 
-PDF 可以直接阅读。PPT 和 PPTX 需要本机安装 PowerPoint 或 LibreOffice，转换后显示静态页面。只有 PDF 时无需安装转换软件。
+PDF 可以直接阅读。PPT 和 PPTX 需要本机安装 PowerPoint 或 LibreOffice，转换后显示静态页面。Word 文档可使用 Word 或 LibreOffice，TXT / Markdown 使用 Edge 或 Chrome 排版。
 
 阅读、搜索和自己记笔记无需连接模型。需要 AI 解释时，再到[连接与设置](#/manual/settings/connect)完成连接。
 

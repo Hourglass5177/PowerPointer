@@ -7,7 +7,7 @@
 3. [阅读与定位](reading.md)
 4. [提问与理解](questions.md)
 5. [笔记与复习](notes.md)
-6. [总览与章节整理](overview.md)
+6. [课程总览与导读](overview.md)
 7. [历史与会话](history.md)
 8. [研究与成果](research.md)
 9. [连接与设置](settings.md)
