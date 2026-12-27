@@ -33,12 +33,12 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
     if (!enabled || !courseId) { setLoading(false); return; }
     let disposed = false;
     if (saved.courseId !== courseId) setLoading(true);
-    api<KnowledgeRevision[]>(`/courses/${courseId}/knowledge`)
+    api<KnowledgeRevision[]>(`/courses/${courseId}/knowledge?view=guide`)
       .then(revisions => { if (!disposed) { setSaved({ courseId, revisions }); setError(""); } })
       .catch(e => { if (!disposed) setError(e.message); })
       .finally(() => { if (!disposed) setLoading(false); });
     return () => { disposed = true; };
-  }, [enabled, courseId, resultVersion]);
+  }, [enabled, courseId, windows.knowledgeProgress.filter(p=>p.courseId===courseId).map(p=>p.id+":"+p.state).join(),course?.knowledgeRevisionId]);
   const latest = [...revisions].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
   const running = revisions.find(k => k.state === "building");
   const building = !!running || windows.knowledgeProgress.some(p => p.courseId === courseId && p.state === "building");
@@ -46,8 +46,10 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
     .sort((a, b) => (a.summaryUpdatedAt || a.createdAt).localeCompare(b.summaryUpdatedAt || b.createdAt));
   const current = completed.find(k => k.id === course?.knowledgeRevisionId) || completed.at(-1);
   const viewed = history ? revisions.find(k => k.id === selectedHistory) || latest : current;
-  const task = running || latest;
-  const recordRevision = history ? viewed : task;
+  const status=windows.knowledgeProgress.find(p=>p.id===(running||latest)?.id);
+  const task = running && status?.phase ? {...running,phase:status.phase as KnowledgeRevision["phase"]} : running||latest;
+  const progress = status?.guideProgress;
+  const recordRevision = history ? viewed : task || current;
   const sessionOptions = [
     ...(recordRevision?.courseSessionId ? [{ id: recordRevision.courseSessionId, title: "课程会话" }] : []),
     ...(recordRevision?.chapters.filter(c => c.sessionId).map(c => ({ id: c.sessionId!, title: r.documents.find(d => d.id === c.documentId)?.name || "历史课件" })) || []),
@@ -75,7 +77,7 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
     try {
       const result = await action();
       if (refresh) {
-        const revisions = await api<KnowledgeRevision[]>(`/courses/${courseId}/knowledge`);
+        const revisions = await api<KnowledgeRevision[]>(`/courses/${courseId}/knowledge?view=guide`);
         if (activeCourse.current === courseId) setSaved({ courseId, revisions });
       }
       return result;
@@ -99,8 +101,8 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
     setHistory(false);
     return perform(() => api<KnowledgeRevision>(`/courses/${courseId}/knowledge`, { method: "POST", body: JSON.stringify({ ...settings, presetId: preset.id, kind: "guide", force, learnerRequest, conversationId, requestId }) }));
   };
-  const adopt = (revision: KnowledgeRevision) => perform(async () => {
-    const saved = await api<KnowledgeRevision>(`/knowledge/${revision.id}/adopt`, { method: "POST", body: JSON.stringify({ expectedRevisionId: course?.knowledgeRevisionId }) });
+  const adopt = (revision: KnowledgeRevision, section?:string) => perform(async () => {
+    const saved = await api<KnowledgeRevision>(`/knowledge/${revision.id}/adopt`, { method: "POST", body: JSON.stringify({ expectedRevisionId: course?.knowledgeRevisionId, section, restore:revision.publication==="adopted" }) });
     r.setCourses(items => items.map(c => c.id === courseId ? { ...c, knowledgeRevisionId: saved.id, knowledgeStale: false } : c));
     return saved;
   });
@@ -108,6 +110,6 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
   const resume = () => { if (task && r.requireAI()) void perform(() => api(`/knowledge/${task.id}/resume`, { method: "POST", body: JSON.stringify({ retryFailed: true }) })); };
   const stale = !!current && (!!course?.knowledgeStale || current.documentIds.length !== selected.length || current.documentIds.some(id => !selected.includes(id)) || current.guide?.preset.id !== preset.id || current.guide?.preset.updatedAt !== preset.updatedAt);
   const elapsed = running ? (running.elapsedMs || 0) + Math.max(0, now - new Date(running.updatedAt || running.createdAt).getTime()) : task?.elapsedMs || 0;
-  return { course, revisions, loading, busy, error, settings, setSettings, presets, preset, choosePreset, history, setHistory, selectedHistory, setSelectedHistory, details, setDetails, record, recordLoading, recordError, setRecordId, activeRecordId, recordRevision, sessionOptions, documents, selected, pages, select, current, viewed, task, building, model, readyToGenerate, stale, elapsed, start, stop, resume, adopt, resultVersion };
+  return { course, revisions, loading, busy, error, settings, setSettings, presets, preset, choosePreset, history, setHistory, selectedHistory, setSelectedHistory, details, setDetails, record, recordLoading, recordError, setRecordId, activeRecordId, recordRevision, sessionOptions, documents, selected, pages, select, current, viewed, task, progress, building, model, readyToGenerate, stale, elapsed, start, stop, resume, adopt, resultVersion };
 }
 export type Overview = ReturnType<typeof useOverview>;

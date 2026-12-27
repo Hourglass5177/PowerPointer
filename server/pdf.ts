@@ -1,5 +1,5 @@
 import { createCanvas, DOMMatrix, ImageData, Path2D } from "@napi-rs/canvas";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createRequire } from "node:module";
 import type { Rect } from "../shared/types.ts";
@@ -8,14 +8,28 @@ Object.assign(globalThis, { DOMMatrix, ImageData, Path2D });
 const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
 export const pdfOperators = pdfjs.OPS;
 const imageWork = new Map<string, Promise<Buffer>>();
+const pageCache = new Map<string, Buffer>();
+let cachedBytes = 0;
+const maxCachedBytes = 48 * 1024 * 1024;
 export async function cachedPageImage(dir: string, id: string, page: number) {
   if (!/^[a-f0-9]{64}$/.test(id) || !Number.isInteger(page) || page < 1) throw Error("无效的页面缓存路径");
-  const folder = path.join(dir, "page-images"), file = path.join(folder, `${id}-${page}-300dpi.png`);
-  try { return await readFile(file); } catch {}
-  let work = imageWork.get(file);
+  const file = path.join(dir, "pdfs", id + ".pdf");
+  const key = file + ":" + page;
+  const cached = pageCache.get(key);
+  if (cached) { pageCache.delete(key); pageCache.set(key, cached); return cached; }
+  let work = imageWork.get(key);
   if (!work) {
-    work = (async () => { const bytes = await renderPage(path.join(dir, "pdfs", `${id}.pdf`), page, 0, undefined); await mkdir(folder, { recursive: true }); await writeFile(file, bytes); return bytes; })().finally(() => imageWork.delete(file));
-    imageWork.set(file, work);
+    work = renderPage(file, page, 0).then(bytes => {
+      if (bytes.length <= maxCachedBytes) {
+        while (cachedBytes + bytes.length > maxCachedBytes) {
+          const [first, old] = pageCache.entries().next().value!;
+          pageCache.delete(first); cachedBytes -= old.length;
+        }
+        pageCache.set(key, bytes); cachedBytes += bytes.length;
+      }
+      return bytes;
+    }).finally(() => imageWork.delete(key));
+    imageWork.set(key, work);
   }
   return work;
 }

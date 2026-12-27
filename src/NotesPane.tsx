@@ -1,3 +1,4 @@
+import { returnToGuide } from "./selection.ts";
 import { BufferedTextarea, BufferedInput } from "./BufferedInput.tsx";
 import { useEffect, useRef, useState } from "react";
 import type { LearningNote, Rect } from "../shared/types.ts";
@@ -74,9 +75,10 @@ function NoteEditor({ note, notes: n, r, onNavigate }: { note: LearningNote; not
     <div className="note-provenance">
       <h3>{note.anchor?.kind === "answer" ? "AI 回答摘录 · 原讨论页" : note.originTurnId ? "收藏回答的来源" : "来源"}</h3>
       {note.anchor && <>
+        {note.anchor.guideRevisionId || note.anchor.guideConversationId ? <button className="note-source-link" onClick={()=>returnToGuide(r,note.anchor!)}><Icon name="list" size={15}/>返回{note.anchor.guideConversationId?"总览对话":"课程总览"} ↗</button> :
         <button className="note-source-link" disabled={!available(note.anchor.documentId)} onClick={() => { r.navigateSource(note.anchor!.page, note.anchor!.documentId, note.anchor!.rect, note.anchor!.rects); onNavigate(); }}>
           <Icon name="file" size={15} />{note.anchor.documentName || "课件"} · 第 {note.anchor.page} 页{!available(note.anchor.documentId) ? " · 来源已删除" : " ↗"}
-        </button>
+        </button>}
         {!!note.anchor.text && <blockquote>{note.anchor.text}</blockquote>}
         {note.anchor.kind === "rectangle" && (note.anchor.image || available(note.anchor.documentId)) && <img className="note-crop" src={note.anchor.image ? `/api/attachments/${note.anchor.image}` : renderUrl(note.anchor.documentId, note.anchor.page, note.anchor.rotation, note.anchor.rect, true)} alt="收藏的框选区域" />}
       </>}

@@ -94,6 +94,9 @@ export interface ToolActivity {
   links?: { title: string; url: string }[];
 }
 export interface QuestionSnapshot {
+  guideStyle?: import("./guide-view.ts").GuideStyle;
+  guideScope?: string[];
+  guideQuote?: string;
   documentId: string;
   conversationId: string;
   page: number;
@@ -173,6 +176,9 @@ export interface TurnProgress {
 }
 
 export interface SelectionRef {
+  guideConversationId?: string;
+  guideAnchor?: string;
+  guideRevisionId?: string;
   id: string;
   kind: "rectangle" | "text" | "answer";
   documentId: string;
@@ -273,6 +279,7 @@ export interface KnowledgeRevision {
   retries?: (import("./ai-errors.ts").AIRetryStatus & { sessionId: string; key: string; title: string })[];
   guide?: import("./guide.ts").GuideSnapshot;
   tasks?: import("./guide.ts").GuideTask[];
+  guideUsage?: import("./guide.ts").GuideUsage;
   coverage?: import("./guide.ts").GuideCoverage[];
   kind?: "guide";
   analyzedDocumentIds?: string[];
@@ -368,6 +375,8 @@ export interface ReadingSeed {
   compressed?: boolean;
 }
 export interface KnowledgeReadTurn {
+  imageCount?: number;
+  evidenceThreadId?: string;
   evidence?: string[];
   id: string;
   key: string;

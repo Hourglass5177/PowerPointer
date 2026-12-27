@@ -71,7 +71,7 @@ export function discussionCheckpoint(store: Store, input: { id: string; title: s
   const settings = { model: last.model, connectionId: last.connectionId || "codex" };
   const node = createReadingSession(store, input.courseId || "", input.readingSeed?.documentIds || last.snapshot.documentIds || [input.documentId], settings, input.title, input.readingSeed?.total || 0, input.documentId, input.readingSeed);
   node.level = level; node.ownerId = input.id; node.cacheKey = key;
-  node.turns = prefix.map(t => ({ id: t.id, key: t.id, prompt: `${t.question}\n选区：${t.snapshot.selectedText || ""}`, answer: t.answer, images: [...t.snapshot.images], sources: [...t.snapshot.sources, ...(t.toolSources || [])], pages: [], runtimeTurnId: t.threadTurnId, state: "completed" }));
+  node.turns = prefix.map(t => ({ id: t.id, key: t.id, prompt: `${t.question}\n选区：${t.snapshot.guideQuote || t.snapshot.selectedText || ""}`, answer: t.answer, images: [...t.snapshot.images], sources: [...t.snapshot.sources, ...(t.toolSources || [])], pages: [], runtimeTurnId: t.threadTurnId, state: "completed" }));
   node.threadId = last.runtimeThreadId || input.threadId;
   node.checkpoint = { ...checkpoint(node, node.threadId && last.threadTurnId ? "fork" : "context", input.readingSeed?.completed || 0), contextVersion: last.contextVersion || input.contextVersion };
   store.put("knowledgeSession", node);

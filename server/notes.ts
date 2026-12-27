@@ -58,7 +58,9 @@ export class NotesService {
       const history = [...(context?.turns || []), ...this.store.all<Turn>(kind).filter(t => t.conversationId === turn.conversationId)];
       const sources = citedSources(turn.answer, sourceMap(history));
       const session = turn.readingSessionId ? this.store.get<ReadingSession>("reading", turn.readingSessionId) : undefined;
+      const guide = kind==="turn" && this.store.conversation(turn.conversationId)?.kind==="guide";
       const anchor = session?.selection || turn.snapshot.selections?.[0] || {
+        ...(guide ? {guideConversationId:turn.conversationId,guideRevisionId:turn.snapshot.knowledgeRevisionId||turn.guideRevisionId,turnId:turn.id}:{}),
         id: randomUUID(), kind: turn.snapshot.rect ? "rectangle" as const : "text" as const,
         documentId: turn.snapshot.documentId, documentName: this.store.document(turn.snapshot.documentId)?.name,
         page: turn.snapshot.page, rotation: turn.snapshot.rotation, rect: turn.snapshot.rect,

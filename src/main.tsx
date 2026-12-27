@@ -99,7 +99,7 @@ function App() {
   }, []);
   useEffect(() => {
     setPointerMenu(undefined);
-  }, [r.docId, r.doc?.page, r.doc?.rotation, r.doc?.zoom]);
+  }, [r.docId, r.doc?.page, r.doc?.rotation, r.doc?.zoom, r.courseId,r.workspaceView]);
   const [researchRequest, setResearchRequest] = useState<ResearchRequest>();
   useEffect(() => {
     const open = (event: Event) => { setResearchRequest((event as CustomEvent<ResearchRequest>).detail); r.setWorkspaceView("research"); };
@@ -234,7 +234,7 @@ function App() {
   const actions: Record<ReadingAction, () => void> = {
     text: () => r.setPointerMode(r.pointerMode === "read" ? "none" : "read"),
     box: () => r.setPointerMode(r.pointerMode === "box" ? "none" : "box"),
-    search: openSearch,
+    search: () => r.workspaceView==="overview" ? window.dispatchEvent(new Event("guide:search")) : openSearch(),
     jump: () => {
       pageField.current?.focus();
       pageField.current?.select();
@@ -268,7 +268,7 @@ function App() {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const target = e.target instanceof HTMLElement ? e.target : document.body;
       const openDetails = Array.from(
-        document.querySelectorAll<HTMLDetailsElement>("details[open]"),
+        document.querySelectorAll<HTMLDetailsElement>("details[open]:not(.guide-question-index)"),
       ).filter((el) => el.getClientRects().length > 0 && !el.closest("[inert]"));
       if (e.key === "Escape") {
         const detail =
@@ -295,7 +295,7 @@ function App() {
           )
         )
           return;
-        else if (r.workspaceView === "reading" && r.pointerMode !== "none") {
+        else if (["reading","overview"].includes(r.workspaceView) && r.pointerMode !== "none") {
           r.setBoxMode(false);
           focusReader();
         } else if (window.getSelection()?.toString())
@@ -310,7 +310,7 @@ function App() {
         (!!target.closest(".reader-surface") &&
           !target.closest("button,a,input,select,textarea,[role=separator]"));
       const context = {
-        active:
+        active: r.workspaceView==="overview" ||
           r.workspaceView === "reading" &&
           !!r.doc &&
           !(r.course && !r.course.documentIds.length) &&
@@ -326,6 +326,7 @@ function App() {
         singleKeys,
       };
       const action = readingShortcut(e, context);
+      if(r.workspaceView==="overview" && (!action || !["text","box","search","help"].includes(action)))return;
       if (action) {
         e.preventDefault();
         actions[action]();
@@ -483,11 +484,11 @@ function App() {
               ? chapterName(r.course, r.doc)
               : r.workspaceView !== "reading" && r.course?.name}
           </span>
-          {r.workspaceView === "reading" && (
+          {(r.workspaceView==="reading" || r.workspaceView==="overview") && (
             <>
-              <div className="reader-tools">
+              <div className="reader-tools" data-guide={r.workspaceView==="overview"}>
                 <button
-                  disabled={!r.doc}
+                  disabled={r.workspaceView==="overview"?!r.course:!r.doc}
                   aria-pressed={r.pointerMode === "read"}
                   onClick={actions.text}
                   title="选字 (V)"
@@ -497,7 +498,7 @@ function App() {
                   <span>选字</span>
                 </button>
                 <button
-                  disabled={!r.doc}
+                  disabled={r.workspaceView==="overview"?!r.course:!r.doc}
                   aria-pressed={r.boxMode}
                   onClick={actions.box}
                   title="选框 (B)"
@@ -507,15 +508,15 @@ function App() {
                   <span>选框</span>
                 </button>
                 <button
-                  disabled={!r.doc}
+                  disabled={r.workspaceView==="overview"?!r.course:!r.doc}
                   onClick={actions.search}
-                  title="搜索课件 (Ctrl/Cmd + F)"
+                  title={r.workspaceView==="overview"?"搜索总览与对话 (Ctrl/Cmd + F)":"搜索课件 (Ctrl/Cmd + F)"}
                   aria-keyshortcuts="Control+F Meta+F"
                 >
                   <Icon name="search" size={16} />
                   <span>搜索</span>
                 </button>
-                <details className="popover">
+                {r.workspaceView==="reading" && <><details className="popover">
                   <summary>
                     适配
                     <Icon name="down" size={12} />
@@ -574,9 +575,9 @@ function App() {
                       添加资料
                     </button>
                   </div>
-                </details>
+                </details></>}
               </div>
-              {!narrow && <button
+              {r.workspaceView==="reading" && !narrow && <button
                 className="chat-toggle"
                 aria-pressed={showChat}
                 onClick={toggleChat}
@@ -584,7 +585,7 @@ function App() {
                 <Icon name="chat" size={17} />
                 {sideView === "notes" ? "笔记" : "对话"}
               </button>}
-              {narrow && <div className="mobile-reading-tabs" aria-label="阅读面板"><button aria-pressed={!mobileChat} onClick={() => setMobileChat(false)}>原文</button><button aria-pressed={mobileChat && sideView === "chat"} onClick={() => { setSideView("chat"); setMobileChat(true); }}>对话</button><button aria-pressed={mobileChat && sideView === "notes"} onClick={() => openNotes()}>笔记</button></div>}
+              {r.workspaceView==="reading" && narrow && <div className="mobile-reading-tabs" aria-label="阅读面板"><button aria-pressed={!mobileChat} onClick={() => setMobileChat(false)}>原文</button><button aria-pressed={mobileChat && sideView === "chat"} onClick={() => { setSideView("chat"); setMobileChat(true); }}>对话</button><button aria-pressed={mobileChat && sideView === "notes"} onClick={() => openNotes()}>笔记</button></div>}
             </>
           )}
           <details className="popover help-menu"><summary aria-label="帮助"><Icon name="info" size={18} /></summary><div className="popover-panel"><button onClick={event => manual.open(undefined, event.currentTarget)}>使用手册</button><button onClick={() => setGuide(true)}>阅读引导</button><button onClick={() => setShortcutOpen(true)}>快捷键</button><button onClick={() => setSettings(true)}>连接与环境检查</button></div></details>
@@ -851,6 +852,8 @@ function App() {
             r={r}
             overview={overview}
             sourcesVisible={showNav}
+            onNavigate={()=>{if(windowWidth<1200)closeNav()}}
+            saveNote={notes.create}
             onOpenSources={openOverviewSources}
             onCreate={() => setCreating(true)}
           />
@@ -871,8 +874,8 @@ function App() {
       {creating && <CreateCourse r={r} onClose={() => setCreating(false)} />}
       {pointerMenu && <SelectionPanel key={pointerMenu.selection.id} request={pointerMenu} r={r} reading={reading}
         dismiss={() => setPointerMenu(undefined)}
-        onNote={async () => { const note = await notes.create({anchor:pointerMenu.selection}); window.getSelection()?.removeAllRanges(); openNotes(note.id); }}
-        onReference={async () => { await r.addReference(pointerMenu.selection); setSideView("chat"); if(narrow)setMobileChat(true); else setChatOpen(true); window.getSelection()?.removeAllRanges(); r.input.current?.focus(); }} />}
+        onNote={async () => { const note = await notes.create({anchor:pointerMenu.selection,...(pointerMenu.onReference?{text:pointerMenu.selection.text}:{})}); window.getSelection()?.removeAllRanges(); openNotes(note.id); }}
+        onReference={async () => { if(pointerMenu.onReference){pointerMenu.onReference();window.getSelection()?.removeAllRanges();return} await r.addReference(pointerMenu.selection); setSideView("chat"); if(narrow)setMobileChat(true); else setChatOpen(true); window.getSelection()?.removeAllRanges(); r.input.current?.focus(); }} />}
       {showJobs && r.jobs.length > 0 && (
         <section className="import-tray" aria-label="导入任务">
           <div className="pane-heading">

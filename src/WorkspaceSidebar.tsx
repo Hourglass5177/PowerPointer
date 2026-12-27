@@ -5,7 +5,7 @@ import { Icon } from "./controls.tsx";
 import { chapterName, courseSections, chapterStateLabels } from "../shared/learning.ts";
 import type { ReadingWindows } from "./useReadingWindows.ts";
 import type { Overview } from "./useOverview.ts";
-import { OverviewSources } from "./OverviewSources.tsx";
+
 import { useSelectedListScroll } from "./useSelectedListScroll.ts";
 
 export function WorkspaceSidebar({
@@ -145,7 +145,7 @@ export function WorkspaceSidebar({
           )}
         </div>
       )}
-      {r.workspaceView === "overview" && r.course && <OverviewSources r={r} overview={overview} onNavigate={() => { if (window.innerWidth < 1200) onClose(); }} />}
+      {r.workspaceView === "overview" && r.course && <div className="guide-nav-slot" id="guide-navigation" />}
       <div className="sidebar-bottom">
         <button onClick={onSettings}>
           <Icon name="settings" size={17} />

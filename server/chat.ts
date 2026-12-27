@@ -170,12 +170,14 @@ export class ChatService {
         ? course?.knowledgeRevisionId
         : undefined,
       contextSnapshotId: c.seedContextId,
-      knowledgeSnapshot: captureKnowledge(this.store, c.courseId, course?.selectedDocumentIds || [d.id]),
-      noteSnapshot: captureNotes(this.store, c.courseId, course?.selectedDocumentIds || [d.id]),
+      knowledgeSnapshot: c.kind === "guide" ? undefined : captureKnowledge(this.store, c.courseId, course?.selectedDocumentIds || [d.id]),
+      noteSnapshot: captureNotes(this.store, c.courseId, c.kind === "guide" && snapshot.guideScope || course?.selectedDocumentIds || [d.id]),
     };
     if (c.kind === "guide") {
-      snapshot = { ...snapshot, scope: "full", page: 1, rotation: 0, selectedText: "", rect: undefined, extraPages: [], selections: [], knowledgeRevisionId: guide?.id,
-        knowledgeSnapshot: guide ? { kind: "guide", capturedAt: new Date().toISOString(), summary: guide.summary, chapters: [], sources: (guide.frameworkSources || []).filter(s => snapshot.documentIds?.includes(s.documentId) && !s.deleted), completed: guide.checkpoint?.completed || 0, total: guide.total } : undefined };
+      const ids = snapshot.guideScope || snapshot.documentIds || [d.id];
+      if (!ids.length || !ids.includes(d.id) || ids.some(id=>!course?.selectedDocumentIds.includes(id))) throw Error("本次提问范围已变化，请重新选择");
+      snapshot = { ...snapshot, documentIds:ids, scope: "full", page: 1, rotation: 0, selectedText: "", rect: undefined, extraPages: [], selections: [], knowledgeRevisionId: guide?.id,
+        knowledgeSnapshot: guide && !snapshot.guideStyle ? { kind: "guide", capturedAt: new Date().toISOString(), summary: guide.summary, chapters: [], sources: (guide.frameworkSources || []).filter(s => snapshot.documentIds?.includes(s.documentId) && !s.deleted), completed: guide.checkpoint?.completed || 0, total: guide.total } : undefined };
     }
     for (const s of snapshot.selections || [])
       if (
@@ -206,7 +208,7 @@ export class ChatService {
     this.transaction(() => {
       if (!this.store.conversation(c.id)) c.readingSeed = courseRoot(this.store, c.courseId, d.id);
       const title =
-        !c.titleEdited && !this.turns(c.id).length
+        (c.kind === "guide" && !c.branchTurnId && this.store.guideView(c.id).every(t=>t.guideRevisionId && !t.snapshot.knowledgeRevisionId)) || (!c.titleEdited && !this.turns(c.id).length)
           ? autoTitle(question)
           : c.title;
       this.store.put("conversation", { ...c, title, updatedAt: now });

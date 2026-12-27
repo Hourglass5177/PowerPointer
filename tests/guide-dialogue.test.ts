@@ -1,3 +1,6 @@
+import { learningHistory } from "../server/learning-background.ts";
+import { ReadingService } from "../server/reading.ts";
+import { guideForView,guideSections } from "../shared/guide-view.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -206,4 +209,71 @@ test("已保存的未通过审稿草稿可继续修订，并复用该稿的题�
     assert.deepEqual(calls.map(c => c.key), ["review"]); assert.match(calls[0].prompt, /补足题目条件/);
     assert.ok(progress.some(p => p.includes("正在检查改稿")));
   } finally { f.clean(); }
+});
+
+test("总览分支固定起点、保留引用选区，编辑排除目标回答，父会话和后续轮次不受影响",()=>{
+  const f=fixture();
+  try{
+    f.base.requestTurnId=randomUUID();
+    f.store.put("knowledge",f.base);
+    const c=createGuideConversation(f.store,f.course,f.base);
+    const root=f.store.turnsOf(c.id)[0];
+    const prefix=["甲","乙","丙"].map((word,i)=>f.store.put("turn",{...root,id:randomUUID(),guideRevisionId:undefined,
+      question:"问题"+word,answer:"回答"+word,snapshot:{...root.snapshot,guideQuote:"选区"+word,knowledgeRevisionId:f.base.id},
+      threadTurnId:"step"+i,runtimeThreadId:"original",contextVersion:"test"}));
+    const a=createGuideConversation(f.store,f.course,f.base,{turnId:prefix[1].id});
+    const b=createGuideConversation(f.store,f.course,f.base,{turnId:prefix[1].id,before:true});
+    assert.deepEqual(f.store.turnsOf(c.id).map(t=>t.id),[root.id,...prefix.map(t=>t.id)]);
+    assert.equal(a.readingSeed?.turnId,"step1");
+    assert.equal(b.readingSeed?.turnId,"step0");
+    assert.deepEqual(learningHistory(f.store,a.readingSeed).map(t=>t.answer),["原版总览","回答甲","回答乙"]);
+    assert.match(learningHistory(f.store,b.readingSeed).at(-1)!.prompt,/选区甲/);
+    assert.equal(f.store.turnsOf(a.id).length,1);
+    const reading=new ReadingService(f.store,async()=>{},()=>{},()=>{},()=>{});
+    const layout={x:.1,y:.2,width:400,height:440,minimized:false};
+    const selection={id:randomUUID(),kind:"answer" as const,documentId:f.docs[0].id,page:1,rotation:0,text:"选中一段话"};
+    const pane=reading.create({id:randomUUID(),selection:{...selection,turnId:prefix[1].id},conversationId:c.id,settings:{},layout});
+    assert.equal(pane.readingSeed?.sessionId,a.readingSeed?.sessionId);
+    assert.equal(pane.selection.guideRevisionId,f.base.id);
+    const doc=reading.create({id:randomUUID(),selection:{...selection,guideRevisionId:f.base.id},courseId:f.course.id,settings:{},layout});
+    assert.equal(doc.readingSeed?.sessionId,f.base.checkpoint?.sessionId);
+  }finally{f.clean()}
+});
+test("临时提问范围与课程选择相互独立，浏览只带引用过的来源，增量读取复用未变消息",()=>{
+  const f=fixture();
+  try{
+    const refs=f.docs.map((d,i)=>({id:"ref"+i,documentId:d.id,page:1,text:"内容"+i}));
+    Object.assign(f.base,{frameworkSources:refs, summary:"原稿 [页](source:ref0)"});
+    f.store.put("knowledge",f.base);
+    assert.equal(guideForView(f.base).frameworkSources?.length,1);
+    const c=createGuideConversation(f.store,f.course,f.base);
+    const chat=new ChatService(f.store,{} as Codex,()=>{},async()=>{});
+    const scope=[f.docs[1].id];
+    const input={documentId:scope[0], conversationId:c.id, guideScope:scope, guideStyle:"short" as const,
+      guideQuote:"选区", scope:"full" as const,page:1,rotation:0,selectedText:"",extraPages:[]};
+    assert.throws(()=>chat.create("问题",{...input,guideScope:[scope[0],"invalid"]},randomUUID()),/范围/);
+    const t=chat.create("问题",input,randomUUID());
+    assert.equal(t.snapshot.knowledgeSnapshot,undefined);
+    assert.deepEqual(t.snapshot.documentIds,scope);
+    assert.equal(f.store.get<Course>("course",f.course.id)?.selectedDocumentIds.length,2);
+    const before=f.store.guideView(c.id);
+    f.store.put("turn",{...t,answer:"答案 [页](source:ref1)",toolSources:refs});
+    const next=f.store.guideView(c.id);
+    assert.equal(before[0],next[0]);assert.notEqual(before[1],next[1]);
+    assert.deepEqual(next[1].toolSources?.map(s=>s.id),["ref1"]);
+  }finally{f.clean()}
+});
+test("局部采用保留其余章节和原版继承关系，可恢复之前的总览",()=>{
+  const f=fixture();
+  try{
+    const sources=f.docs.map((d,i)=>({id:"ref"+i,documentId:d.id,page:1,text:"来源"}));
+    const summary="## 甲\n原文 [页](source:ref0)\n\n## 乙\n保持 [页](source:ref1)";
+    const base=f.store.put<KnowledgeRevision>("knowledge",{...f.base,publication:"adopted",guide:undefined,frameworkSources:sources,summary});
+    const draft=f.store.put<KnowledgeRevision>("knowledge",{...base,baseRevisionId:base.id,id:randomUUID(),publication:"draft",summary:summary.replace("原文","修订").replace("保持","其他")});
+    const merged=f.knowledge.adopt(draft.id,base.id,{section:guideSections(summary)[0].key});
+    assert.notEqual(merged.id,draft.id);assert.equal(merged.summary,summary.replace("原文","修订"));
+    assert.equal(learningHistory(f.store,merged.checkpoint)[0].answer,merged.summary);
+    assert.equal(f.knowledge.get(base.id).summary,summary);
+    assert.equal(f.knowledge.adopt(base.id,merged.id,{restore:true}).summary,summary);
+  }finally{f.clean()}
 });

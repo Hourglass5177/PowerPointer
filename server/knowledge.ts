@@ -1,3 +1,5 @@
+import { guideSections } from "../shared/guide-view.ts";
+import { learningSeed } from "./learning-background.ts";
 import { AILimitReached } from "../shared/ai-policy.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Store } from "./store.ts";
@@ -24,6 +26,7 @@ export type KnowledgeGenerator = (input: { prompt: string; documentId?: string; 
 export interface KnowledgeOptions { documentIds?: string[]; overviewOnly?: boolean; force?: boolean; kind?: "guide" | "legacy"; presetId?: string; learnerRequest?: string; conversationId?: string; requestId?: string }
 const CACHE_VERSION = "chapter-v3";
 export class KnowledgeService {
+  private guideProgress = new Map<string, import("../shared/guide.ts").GuideProgress>();
   private tasks = new Map<string, AbortController>();
   constructor(private store: Store, private courses: CourseService, private generate: KnowledgeGenerator, private notify: () => void, private engine?: KnowledgeEngineFactory, private publishTurn?: (turn: Turn) => void, private prepareBackground?: (revision: KnowledgeRevision) => void) {
     for (const saved of store.all<KnowledgeRevision>("knowledge")) {
@@ -50,7 +53,7 @@ export class KnowledgeService {
     if (conversation && r.requestTurnId) {
       const turn = guideTurn(conversation, r, this.store.turn(r.requestTurnId));
       this.store.put("turn", turn); this.publishTurn?.(turn);
-      if (r.state === "completed" && r.checkpoint) this.store.put("conversation", { ...conversation, guideRevisionId: r.id, readingSeed: structuredClone(r.checkpoint), threadId: undefined, updatedAt: r.updatedAt });
+      if (r.state === "completed" && r.checkpoint) this.store.put("conversation", { ...conversation, guideRevisionId: r.id, readingSeed: learningSeed(r.checkpoint), threadId: undefined, updatedAt: r.updatedAt });
     }
     this.notify(); return r;
   }
@@ -99,14 +102,38 @@ export class KnowledgeService {
     });
     void this.run(r.id); return r;
   }
-  adopt(id: string, expectedRevisionId?: string) {
+  adopt(id: string, expectedRevisionId?: string, options: { section?:string; restore?:boolean }={}) {
     const revision = this.get(id), course = this.courses.get(revision.courseId);
     if (course.knowledgeRevisionId === id) return revision;
     if (revision.state !== "completed" || revision.qualityIssues?.length || !revision.checkpoint) throw Error("这份草稿尚未完整生成，请先完成修订");
-    if (course.knowledgeRevisionId !== expectedRevisionId || course.knowledgeRevisionId !== revision.baseRevisionId) throw Error("当前总览已有更新，请基于最新版本重新整理改稿");
+    if (course.knowledgeRevisionId !== expectedRevisionId || (course.knowledgeRevisionId !== revision.baseRevisionId && !(options.restore && revision.publication === "adopted" && revision.kind==="guide"))) throw Error("当前总览已有更新，请基于最新版本重新整理改稿");
     if (!sameSources(course.selectedDocumentIds, revision.documentIds)) throw Error("课程资料选择已变化，请按当前资料重新生成");
     if (revision.guide && !sameMaterialNotes(revision.guide.materials, materialSnapshots(this.store, revision.documentIds, revision.courseId))) throw Error("资料备注已变化，请重新生成后采用");
     return this.store.transaction(() => {
+      if (options.section && expectedRevisionId && !options.restore) {
+        const current = this.get(expectedRevisionId);
+        const next = guideSections(revision.summary).find(p=>p.key===options.section);
+        const parts = guideSections(current.summary);
+        const prior = parts.find(p=>p.key===options.section);
+        if (!next || !prior || next.index || !current.checkpoint || !sameSources(current.documentIds,revision.documentIds))
+          throw Error("章节或资料结构已变化，请对照后采用完整版本");
+        prior.text = next.text;
+        const summary=parts.map(p=>p.text).join("\n\n");
+        const sources=[...new Map([...(current.frameworkSources||[]),...(revision.frameworkSources||[])].map(s=>[s.id,s])).values()];
+        const issues=guideCitationIssues(summary.replace(/\n## 考题逐题索引[\s\S]*$/, ""),sources.filter(s=>!s.deleted),current.documentIds);
+        if(issues.length) throw Error("单独采用会影响其他章节的引用，请采用完整版本");
+        const node=createReadingSession(this.store, course.id, current.documentIds, revision.settings, next.title, current.total, undefined, current.checkpoint);
+        node.level="course"; node.guide=current.guide;
+        node.turns=[{id:randomUUID(),key:"guide",prompt:next.title,answer:summary,sources,pages:[],images:[],state:"completed"}];
+        node.checkpoint=checkpoint(node,"context",current.checkpoint.completed);
+        this.store.put("knowledgeSession",node);
+        const fresh:KnowledgeRevision={...current, id:randomUUID(), baseRevisionId:current.id, publication:"adopted",
+          conversationId:undefined, requestId:undefined, requestTurnId:undefined,sourceTurnId:undefined,reviewSessionId:undefined,
+          courseSessionId:node.id,checkpoint:node.checkpoint,summary,frameworkSources:sources,
+          createdAt:new Date().toISOString(),summaryUpdatedAt:new Date().toISOString()};
+        this.courses.save({...course,knowledgeRevisionId:fresh.id, knowledgeStale:false});
+        return this.save(fresh,true);
+      }
       revision.publication = "adopted";
       this.courses.save({ ...course, knowledgeRevisionId: id, knowledgeStale: false });
       return this.save(revision, true);
@@ -165,11 +192,11 @@ export class KnowledgeService {
     if (!sameSources(this.courses.get(course.id).selectedDocumentIds, documentIds)) throw Error("生成期间课程资料又有变化，请按最新资料重新发送修改要求");
     const summary = text + (questions.length ? `\n\n${questionIndex(questions, valid)}` : "");
     const coverage = documentIds.map(id => coverageFrom(valid, id, this.store.document(id)!.pages));
-    const node = createReadingSession(this.store, course.id, documentIds, turn.snapshot, `${course.name} · 修订总览`, total, undefined, base.checkpoint);
+    const node = createReadingSession(this.store, course.id, documentIds, { ...base.settings, model:turn.model, connectionId:turn.connectionId }, `${course.name} · 修订总览`, total, undefined, base.checkpoint);
     node.level = "course"; node.guide = guide;
     node.turns = [{ id: randomUUID(), key: "guide", prompt: turn.question, answer: summary, sources: valid, pages: [], images: [], state: "completed" }];
     node.checkpoint = checkpoint(node, "context", coverage.reduce((n, c) => n + new Set([...c.textPages, ...c.imagePages]).size, 0)); this.store.put("knowledgeSession", node);
-    const revision: KnowledgeRevision = { ...structuredClone(base), documentIds, courseDocumentIds: [...documentIds], total, questions, coverage, pages: base.pages.filter(p => documentIds.includes(p.documentId)), chapters: base.chapters.filter(c => documentIds.includes(c.documentId)), tasks: base.tasks?.filter(t => documentIds.includes(t.documentId)), analyzedDocumentIds: documentIds.filter(id => valid.some(s => s.documentId === id && (s.text || s.image))), id: randomUUID(), conversationId, sourceTurnId: turn.id, requestTurnId: undefined, requestId: undefined, baseRevisionId: course.knowledgeRevisionId, publication: "draft", state: issues.length ? "partial" : "completed", qualityIssues: issues, error: issues.length ? `改稿仍需修订：${issues.join("；")}` : undefined, summary, summaryUpdatedAt: new Date().toISOString(), createdAt: new Date().toISOString(), courseSessionId: node.id, checkpoint: node.checkpoint, reviewSessionId: reviewer.id, frameworkSources: valid, settings: { ...base.settings, ...turn.snapshot }, resultVersion: 0 };
+    const revision: KnowledgeRevision = { ...structuredClone(base), documentIds, courseDocumentIds: [...documentIds], total, questions, coverage, pages: base.pages.filter(p => documentIds.includes(p.documentId)), chapters: base.chapters.filter(c => documentIds.includes(c.documentId)), tasks: base.tasks?.filter(t => documentIds.includes(t.documentId)), analyzedDocumentIds: documentIds.filter(id => valid.some(s => s.documentId === id && (s.text || s.image))), id: randomUUID(), conversationId, sourceTurnId: turn.id, requestTurnId: undefined, requestId: undefined, baseRevisionId: course.knowledgeRevisionId, publication: "draft", state: issues.length ? "partial" : "completed", qualityIssues: issues, error: issues.length ? `改稿仍需修订：${issues.join("；")}` : undefined, summary, summaryUpdatedAt: new Date().toISOString(), createdAt: new Date().toISOString(), courseSessionId: node.id, checkpoint: node.checkpoint, reviewSessionId: reviewer.id, frameworkSources: valid, settings: { ...base.settings, model:turn.model, connectionId:turn.connectionId, reasoningEffort:turn.reasoningEffort, webSearch:turn.snapshot.webSearch }, resultVersion: 0 };
     revision.guide = structuredClone(node.guide);
     this.save(revision, true);
     if (!issues.length) this.store.put("conversation", { ...this.store.conversation(conversationId)!, guideRevisionId: revision.id });
@@ -210,8 +237,18 @@ export class KnowledgeService {
     const controller = new AbortController(); this.tasks.set(id, controller);
     const signal = controller.signal;
     if (this.engine && this.get(id).kind === "guide") {
-      try { const Reader = this.get(id).cacheVersion === TARGET_GUIDE_VERSION ? TargetGuideReader : GlobalGuideReader; await new Reader(this.store, this.engine, (r, result) => this.save(r, result)).run(id, signal); }
-      finally { this.tasks.delete(id); }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const save = (r: KnowledgeRevision, result?: boolean) => this.save(r, result);
+        const reader = this.get(id).cacheVersion === TARGET_GUIDE_VERSION
+          ? new TargetGuideReader(this.store, this.engine, save, undefined, {}, progress => {
+            this.guideProgress.set(id, progress);
+            // Coalesce streaming deltas. Only milestones write a revision or invalidate its history.
+            timer ||= setTimeout(() => { timer = undefined; this.notify(); }, 650);
+          })
+          : new GlobalGuideReader(this.store, this.engine, save);
+        await reader.run(id, signal);
+      } finally { clearTimeout(timer); this.guideProgress.delete(id); this.tasks.delete(id); }
       return;
     }
     if (this.engine && this.get(id).cacheVersion === READING_VERSION) {
@@ -304,7 +341,7 @@ export class KnowledgeService {
     } finally { this.tasks.delete(id); }
   }
   progress() {
-    return this.store.all<KnowledgeRevision>("knowledge").map(r => ({ id: r.id, courseId: r.courseId, state: r.state, total: r.total, completed: r.mode === "overview" ? r.chapters.reduce((n, c) => n + (c.summaryCompleted ?? c.completed ?? 0), 0) : r.pages.filter(p => p.state === "completed").length, failed: r.mode === "overview" ? r.chapters.reduce((n, c) => n + (c.failed || 0), 0) : r.pages.filter(p => p.state === "failed").length, phase: r.phase, activeDocumentId: r.activeDocumentId, activePages: r.activePages, checkpoint: r.checkpoint, resultVersion: r.resultVersion || 0, reused: r.reused || 0, chapters: r.chapters.map(({ documentId, state, completed, failed, total }) => ({ documentId, state, completed, failed, total })) }));
+    return this.store.all<KnowledgeRevision>("knowledge").map(r => ({ id: r.id, courseId: r.courseId, state: r.state, total: r.total, completed: r.mode === "overview" ? r.chapters.reduce((n, c) => n + (c.summaryCompleted ?? c.completed ?? 0), 0) : r.pages.filter(p => p.state === "completed").length, failed: r.mode === "overview" ? r.chapters.reduce((n, c) => n + (c.failed || 0), 0) : r.pages.filter(p => p.state === "failed").length, guideProgress: r.state === "building" ? this.guideProgress.get(r.id) : undefined, phase: r.phase, activeDocumentId: r.activeDocumentId, activePages: r.activePages, checkpoint: r.checkpoint, resultVersion: r.resultVersion || 0, reused: r.reused || 0, chapters: r.chapters.map(({ documentId, state, completed, failed, total }) => ({ documentId, state, completed, failed, total })) }));
   }
   context(id: string | undefined, documentIds: string[]) {
     const r = id ? this.store.get<KnowledgeRevision>("knowledge", id) : undefined;

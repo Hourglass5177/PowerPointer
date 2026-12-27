@@ -10,17 +10,19 @@ export function OverviewSources({ r, overview: o, onNavigate }: { r: Reader; ove
   const disabled = o.busy || o.building || o.loading;
   const ids = o.documents.map(d => d.id);
   const visible = o.documents.filter(d => `${chapterName(o.course, d)} ${d.name}`.toLowerCase().includes(query.trim().toLowerCase()));
-  useEffect(() => { if (all.current) all.current.indeterminate = o.selected.length > 0 && o.selected.length < ids.length; }, [o.selected.length, ids.length]);
+  const matched = visible.map(d=>d.id), included=matched.filter(id=>o.selected.includes(id));
+  const rest=o.selected.filter(id=>!matched.includes(id));
+  useEffect(()=>{if(all.current)all.current.indeterminate=included.length>0 && included.length<matched.length},[included.length,matched.length]);
   useEffect(() => setQuery(""), [o.course?.id]);
   const manage = () => { r.setWorkspaceView("materials"); onNavigate(); };
   return <section className="overview-sources" aria-label="课程来源">
     <div className="overview-sources-heading"><h2>课件来源</h2><span>{o.selected.length} / {ids.length}</span></div>
     <div className="overview-source-search"><Icon name="search" size={15} /><input aria-label="搜索课件来源" placeholder="搜索课件…" value={query} onChange={e => setQuery(e.target.value)} />{query && <button aria-label="清除课件搜索" onClick={() => setQuery("")}><Icon name="close" size={14} /></button>}</div>
     <div className="overview-source-selection">
-      <label><input ref={all} type="checkbox" aria-label="选择全部课件" checked={!!ids.length && o.selected.length === ids.length} disabled={disabled || !ids.length} onChange={e => o.select(e.target.checked ? ids : [])} /><span>全部课件</span></label>
+      <label><input ref={all} type="checkbox" aria-label={query?"选择搜索结果":"选择全部课件"} checked={!!matched.length && matched.length===included.length} disabled={disabled || !matched.length} onChange={e => o.select(e.target.checked ? [...rest,...matched] : rest)} /><span>{query?"搜索结果":"全部课件"}</span></label>
       <details className="popover"><summary aria-label="课件选择操作"><Icon name="more" size={18} /></summary><div className="popover-panel">
-        <button disabled={disabled || !ids.length} onClick={e => { o.select(ids.filter(id => !o.selected.includes(id))); e.currentTarget.closest("details")?.removeAttribute("open"); }}>反选课件</button>
-        <button disabled={disabled || !o.selected.length} onClick={e => { o.select([]); e.currentTarget.closest("details")?.removeAttribute("open"); }}>取消全部选择</button>
+        <button disabled={disabled || !matched.length} onClick={e => { o.select([...rest,...matched.filter(id => !o.selected.includes(id))]); e.currentTarget.closest("details")?.removeAttribute("open"); }}>反选课件</button>
+        <button disabled={disabled || !included.length} onClick={e => { o.select(rest); e.currentTarget.closest("details")?.removeAttribute("open"); }}>{query?"取消选中结果":"取消全部选择"}</button>
       </div></details>
     </div>
     <div className="overview-source-list">{visible.map(doc => {

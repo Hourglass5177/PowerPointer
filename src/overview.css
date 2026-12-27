@@ -35,19 +35,34 @@
 .guide-connection button { font-size: 12px; padding: 4px; color: var(--accent); }
 .guide-progress { margin-top: 20px; padding: 18px 20px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
 .guide-progress-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.guide-progress-top > div { display: flex; align-items: center; gap: 10px; }
-.guide-progress-top strong { font-size: 13px; font-weight: 600; }
-.guide-progress-top time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.guide-progress-top > button { border: 1px solid var(--line); background: var(--paper); font-size: 12px; }
-.guide-progress-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
-.guide-progress-dot.is-running { background: var(--sage); }
+.guide-progress-top strong { font-size: 15px; font-weight: 600; }
+.guide-progress-top > span, .guide-token-line, .guide-work-list { font-size: 12px; font-variant-numeric: tabular-nums; }
+.guide-progress-top > span { display: flex; align-items: center; gap: 14px; color: var(--muted); }
+.guide-progress-top time { padding-left: 14px; border-left: 1px solid var(--line); }
 .guide-progress p { font-size: 12px; color: var(--muted); line-height: 1.7; margin: 12px 0 0; }
-.guide-progress-steps { display: flex; flex-wrap: wrap; gap: 16px 28px; list-style: none; padding: 0; margin: 18px 0 0; }
-.guide-progress-steps li { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
-.guide-progress-steps li > span { width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 50%; font-size: 10px; }
-.guide-progress-steps li[data-state=active] { color: var(--text); font-weight: 600; }
-.guide-progress-steps li[data-state=active] > span { background: var(--sage); color: white; border-color: var(--sage); }
-.guide-progress-steps li[data-state=done] > span { color: var(--sage); border-color: var(--sage); }
+.guide-phase-rail { list-style: none; display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 5px; margin: 18px 0 6px; padding: 0; }
+.guide-phase-rail li { border-top: 3px solid var(--line); padding-top: 7px; color: var(--muted); font-size: 12px; }
+.guide-phase-rail li[data-state=done] { border-color: color-mix(in srgb,var(--sage) 45%,var(--line)); }
+.guide-phase-rail li[data-state=now] { border-color: var(--sage); color: var(--sage); font-weight: 650; }
+.guide-work-list { list-style: none; margin: 12px 0 0; padding: 0; }
+.guide-work-list li { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 10px 0; }
+.guide-work-list li + li { border-top: 1px solid var(--line); }
+.guide-job-title { display: grid; min-width: 0; gap: 4px; }
+.guide-job-title strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; font-weight: 500; }
+.guide-job-title small { color: var(--muted); font-size: inherit; }
+.guide-job-state { display: grid; gap: 6px; flex-shrink: 0; text-align: right; color: var(--sage); }
+.guide-job-state progress { width: 100%; min-width: 0; height: 5px; appearance: none; border: 0; border-radius: 5px; background: var(--line); overflow: hidden; accent-color: var(--sage); }
+.guide-job-state progress::-webkit-progress-bar { background: var(--line); }
+.guide-job-state progress::-webkit-progress-value { background: var(--sage); border-radius: 5px; }
+.guide-token-line { margin-top: 14px; padding-top: 12px; display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); border-top: 1px solid var(--line); }
+.guide-token-line b { font-weight: 550; color: var(--text); }
+@container overview (max-width: 510px) {
+  .guide-work-list li { flex-direction: column; align-items: stretch; gap: 6px; }
+  .guide-job-state { text-align: left; }
+  .guide-job-title strong { white-space: normal; overflow-wrap: anywhere; }
+  .guide-progress-top { align-items: flex-start; flex-direction: column; gap: 5px; }
+  .guide-token-line { gap: 5px 10px; }
+}
 .guide-error { display: flex; align-items: flex-start; gap: 9px; color: #9b4034; font-size: 13px; line-height: 1.7; margin: 16px 0; }
 .guide-error svg { flex: none; margin-top: 3px; }
 .guide-error p { margin: 0; }
@@ -174,7 +189,6 @@
   .guide-outcomes h3 { margin: 0 0 6px; }
   .guide-outcomes p { max-width: none; }
   .guide-progress { padding: 16px; }
-  .guide-progress-steps { gap: 12px; }
   .guide-progress-top { flex-wrap: wrap; }
   .guide-records { padding: 14px; }
 }

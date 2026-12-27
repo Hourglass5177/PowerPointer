@@ -20,7 +20,7 @@ export async function portableContext(config: AIConfig, settings: AISettings, se
   signal.throwIfAborted();
   const inherited: InheritedRecord[] = options.mode === "generation" ? readingHistory(config.store, seed) : learningHistory(config.store, seed);
   const own = turns.filter(t => t.state === "completed" && !(t.guideRevisionId && inherited.some(h => h.answer === t.answer)) && !(seed?.level && ["conversation", "reading"].includes(seed.level) && t.originTurnId && !t.requestId));
-  const records: InheritedRecord[] = [...inherited, ...own.map(t => ({ prompt: t.question, answer: t.answer, sources: citedSources(t.answer, new Map([...t.snapshot.sources, ...(t.toolSources || [])].map(s => [s.id, s]))), images: t.snapshot.images }))];
+  const records: InheritedRecord[] = [...inherited, ...own.map(t => ({ prompt: t.question + (t.snapshot.guideQuote ? "\n选区："+t.snapshot.guideQuote : ""), answer: t.answer, sources: citedSources(t.answer, new Map([...t.snapshot.sources, ...(t.toolSources || [])].map(s => [s.id, s]))), images: t.snapshot.images }))];
   if (!records.length) return [];
   options.onProgress?.({ stage: "background", detail: "完整学习背景已载入，按模型实际容量处理" });
   return messages(config, records);

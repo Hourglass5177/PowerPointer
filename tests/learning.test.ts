@@ -137,6 +137,11 @@ test("独立课件会话与课程隔离；恢复旧任务按章节实际发布�
   try {
     const chat = new ChatService(f.store, {} as Codex, () => {}, async () => {});
     const independent = f.store.put("conversation", { ...f.conversation, id: randomUUID(), courseId: undefined });
+    // Unsent drafts are hidden. Exercise isolation with actual turns in both scopes.
+    assert.equal(chat.list(f.docs[0].id).length,0);
+    for(const owner of [f.conversation,independent]) chat.create("已发送的问题",{
+      documentId:f.docs[0].id, conversationId:owner.id, page:1, rotation:0, selectedText:"", scope:"page", extraPages:[]
+    },randomUUID());
     assert.deepEqual(chat.list(f.docs[0].id).map(c => c.id), [independent.id]);
     const make = (id: string, createdAt: string, published: string, summary: string): KnowledgeRevision => ({ id, courseId: f.course.id, documentIds: [f.docs[0].id], pages: [], chapters: [{ documentId: f.docs[0].id, summary, updatedAt: published }], summary: "", state: "completed", total: 2, createdAt, settings: {} });
     const resumed = make("old", "2026-01-01", "2026-03-01", "恢复后发布");

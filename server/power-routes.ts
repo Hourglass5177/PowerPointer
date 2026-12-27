@@ -1,3 +1,4 @@
+import { guideForView } from "../shared/guide-view.ts";
 import type { Express } from "express";
 import { materialContext, saveMaterialNote } from "./material-context.ts";
 import { guidePreset } from "./guide-presets.ts";
@@ -36,6 +37,8 @@ export const aiSettingsSchema = z.object({
   webSearch: z.boolean().optional(),
 });
 export const selectionSchema = z.object({
+  guideConversationId:id.optional(), guideAnchor:z.string().max(150).optional(),
+  guideRevisionId:id.optional(),
   id,
   kind: z.enum(["rectangle", "text", "answer"]),
   documentId,
@@ -185,9 +188,9 @@ export function powerRoutes(
         .filter(
           (c) =>
             (req.query.kind === "guide" ? c.kind === "guide" : c.kind !== "guide") &&
-            store.turnsOf(c.id).length > 0 &&
             (!courseId || c.courseId === courseId) &&
             (!doc || c.documentId === doc) &&
+            store.hasTurns(c.id) &&
             (!query ||
               c.title.toLocaleLowerCase().includes(query) ||
               store
@@ -300,7 +303,7 @@ export function powerRoutes(
   });
   app.post("/api/courses/:id/conversations", (req, res) => {
     if (req.body?.kind === "guide") {
-      const input = z.object({ kind: z.literal("guide"), reuse: z.boolean().optional(), revisionId: id.optional() }).parse(req.body);
+      const input = z.object({ kind: z.literal("guide"), reuse: z.boolean().optional(), revisionId: id.optional(), branch:z.object({turnId:id,before:z.boolean().optional()}).optional() }).parse(req.body);
       const course = courses.get(req.params.id);
       const existing = input.reuse && store.all<Conversation>("conversation").filter(c => c.kind === "guide" && c.courseId === course.id && !c.archived).sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
       if (existing) { res.json(existing); return; }
@@ -308,7 +311,7 @@ export function powerRoutes(
       const revision = revisionId ? knowledge.get(revisionId) : undefined;
       if (revision && revision.courseId !== course.id) throw Error("总览不属于当前课程");
       if (!revision?.summary) { res.status(409).json({ error: "发送第一条消息后会自动建立会话，请刷新页面后发送。" }); return; }
-      res.json(createGuideConversation(store, course, revision)); notify(); return;
+      res.json(createGuideConversation(store, course, revision, input.branch)); notify(); return;
     }
     const c = courses.get(req.params.id),
       d =
@@ -318,8 +321,27 @@ export function powerRoutes(
       throw Error("请先选择课程课件");
     res.status(409).json({ error: "发送第一条消息后会自动建立会话，请刷新页面后发送。" });
   });
+  app.get("/api/courses/:id/guide-search",(req,res)=>{
+    const course=courses.get(req.params.id);
+    const query=String(req.query.q||"").trim().toLocaleLowerCase();
+    const ids=store.all<import("../shared/types.ts").Conversation>("conversation")
+      .filter(c=>c.kind==="guide"&&c.courseId===course.id&&!c.archived).map(c=>c.id);
+    if(!query||!ids.length){res.json([]);return}
+    const results=[];
+    const rows=store.db.prepare(`SELECT id, json_extract(body,'$.conversationId') AS chat, json_extract(body,'$.question') AS question,
+      json_extract(body,'$.answer') AS answer FROM records WHERE kind='turn' AND json_extract(body,'$.conversationId') IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC`);
+    for(const row of rows.iterate(JSON.stringify(ids))){
+      const question=String(row.question||""),answer=String(row.answer||"");
+      const inQuestion=question.toLocaleLowerCase().includes(query);
+      const value=inQuestion?question:answer, pos=value.toLocaleLowerCase().indexOf(query);
+      if(pos<0)continue;
+      results.push({chat:row.chat,turn:row.id,question:inQuestion,excerpt:value.slice(Math.max(0,pos-24),pos+65)});
+      if(results.length>=80)break;
+    }
+    res.json(results);
+  });
   app.get("/api/courses/:id/knowledge", (req, res) =>
-    res.json(knowledge.list(req.params.id)),
+    res.json(req.query.view==="guide" ? knowledge.list(req.params.id).map(guideForView) : knowledge.list(req.params.id)),
   );
   app.get("/api/knowledge/sessions/:id", (req, res) => {
     const session = store.get("knowledgeSession", id.parse(req.params.id));
@@ -334,8 +356,8 @@ export function powerRoutes(
     res.json(knowledge.start(req.params.id, settings, body));
   });
   app.post("/api/knowledge/:id/adopt", (req, res) => {
-    const body = z.object({ expectedRevisionId: id.optional() }).parse(req.body || {});
-    res.json(knowledge.adopt(req.params.id, body.expectedRevisionId));
+    const body = z.object({ expectedRevisionId: id.optional(), section:z.string().optional(), restore:z.boolean().optional() }).parse(req.body || {});
+    res.json(knowledge.adopt(req.params.id, body.expectedRevisionId, body));
   });
   app.post("/api/learning/background", (req, res) => {
     if (!services.contexts) throw Error("课件背景服务不可用");

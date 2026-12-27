@@ -32,6 +32,27 @@ export interface GuideTask {
   state: "queued" | "running" | "completed" | "failed";
   sessionId?: string; cacheKey?: string; reused?: boolean; error?: string;
 }
+export type GuideActivity = "waiting" | "indexing" | "rendering" | "sending" | "thinking" | "writing" | "checking" | "searching" | "compressing";
+export interface GuideWork {
+  id: string;
+  title: string;
+  activity: GuideActivity;
+  stage?: "evidence" | "questions" | "revision";
+  batch?: number;
+  batches?: number;
+  pages?: number;
+  prepared?: number;
+  images?: number;
+  characters?: number;
+}
+export interface GuideUsage { input: number; output: number; cachedInput?: number }
+export interface GuideProgress {
+  active: GuideWork[];
+  indexed: number;
+  completed: number;
+  reused: number;
+  usage?: GuideUsage;
+}
 export interface GuideCoverage { documentId: string; indexed: number; textPages: number[]; imagePages: number[]; total: number }
 export interface GuideSnapshot { preset: GuidePreset; materials: MaterialContext[]; learnerRequest?: string }
 export interface GuideQuestion {

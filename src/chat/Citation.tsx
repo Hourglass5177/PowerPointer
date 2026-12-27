@@ -1,4 +1,5 @@
 import {
+  createContext, useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -8,6 +9,7 @@ import {
 import { createPortal } from "react-dom";
 import type { Source, Rect } from "../../shared/types.ts";
 import { renderUrl } from "../api.ts";
+export const InspectSource=createContext<((source:Source,anchor:HTMLButtonElement)=>void)|null>(null);
 export function Citation({
   source: initialSource,
   sources,
@@ -19,6 +21,7 @@ export function Citation({
   children?: ReactNode;
   navigate: (n: number, documentId?: string, rect?: Rect, rects?: Rect[]) => void;
 }) {
+  const inspect=useContext(InspectSource);
   const [selectedPage, setSelectedPage] = useState(initialSource.page);
   const source = sources?.find(s => s.page === selectedPage) || initialSource;
   const [open, setOpen] = useState(false),
@@ -80,7 +83,8 @@ export function Citation({
         className="citation-v2"
         aria-label={sources ? `查看 ${initialSource.documentName || "课件"} 来源，共 ${sources.length} 页` : `查看第 ${source.page} 页来源`}
         aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
+        title={inspect ? [source.documentName,"第 "+source.page+" 页",source.text?.slice(0,320)].filter(Boolean).join("\n") : undefined}
+        onClick={event => inspect ? inspect(source,event.currentTarget) : setOpen((value) => !value)}
       >
         {sources ? children : source.deleted
           ? "来源已删除"

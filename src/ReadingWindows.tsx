@@ -12,7 +12,7 @@ import {
 } from "../shared/types.ts";
 import { sourceMap, portableAnswer } from "../shared/chat.ts";
 import { RichAnswer } from "./RichAnswer.tsx";
-import { requestPointer, selectedOrBlock } from "./selection.ts";
+import { requestPointer, selectedOrBlock, returnToGuide } from "./selection.ts";
 import { api, renderUrl } from "./api.ts";
 import { Icon } from "./controls.tsx";
 import { requestSaveAnswer } from "./useNotes.ts";
@@ -351,7 +351,7 @@ function Window({
         <>
           <div className="reading-breadcrumb">
             <button
-              onClick={() =>
+              onClick={() => s.selection.guideRevisionId ? returnToGuide(r,s.selection) :
                 r.navigateSource(
                   s.selection.page,
                   s.selection.documentId,
@@ -361,7 +361,7 @@ function Window({
               }
               title={s.selection.documentName}
             >
-              {s.selection.documentName} · 第 {s.selection.page} 页
+              {s.selection.guideRevisionId ? (s.selection.guideConversationId?"总览对话":"课程总览")+" · 返回选区" : <>{s.selection.documentName} · 第 {s.selection.page} 页</>}
             </button>
             {s.parentId && (
               <>
@@ -420,6 +420,7 @@ function Window({
                 el.scrollHeight - el.scrollTop - el.clientHeight < 40;
             }}
           >
+            {s.selection.guideRevisionId && <blockquote className="guide-window-quote">{s.selection.text}</blockquote>}
             {s.selection.rect && (
               <button
                 className="reading-crop"

@@ -124,6 +124,7 @@ export class ReadTools {
   constructor(
     private dataDir: string,
     context: ReaderToolContext,
+    private pageImage = cachedPageImage,
   ) {
     this.context = contextSchema.parse(context);
     this.db = new DatabaseSync(path.join(dataDir, "library.sqlite"), {
@@ -209,7 +210,7 @@ export class ReadTools {
           const image = !!request.images && !this.context.textOnly;
           sources.push({ ...this.source(page, text, image, doc), coverage: request.offset === 0 && end >= full.length ? "full" : "excerpt" });
           if (end < full.length) omitted.push({ documentId: doc.id, page, offset: end });
-          if (image) images.push({ type: "image", data: (await cachedPageImage(this.dataDir, doc.id, page)).toString("base64"), mimeType: "image/png" });
+          if (image) images.push({ type: "image", data: (await this.pageImage(this.dataDir, doc.id, page)).toString("base64"), mimeType: "image/png" });
         }
       }
       extra = { omitted, note: "已返回所请求范围的完整正文和图像。" };
@@ -270,7 +271,7 @@ export class ReadTools {
         const full = all.find((p) => p.page === page)?.text || "";
         sources.push({ ...this.source(page, full, !this.context.textOnly, doc), coverage: "full" });
         if (this.context.textOnly) continue;
-        const image = await cachedPageImage(this.dataDir, doc.id, page);
+        const image = await this.pageImage(this.dataDir, doc.id, page);
         images.push({
           type: "image",
           data: image.toString("base64"),

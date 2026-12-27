@@ -2,6 +2,8 @@ import type { SelectionRef } from "../shared/types.ts";
 export type PointerRequest = {
   selection: SelectionRef;
   parentId?: string;
+  conversationId?:string;
+  onReference?:()=>void;
   position: { x: number; y: number };
   imageOnly?: boolean;
 };
@@ -28,6 +30,14 @@ export function selectedOrBlock(event: React.MouseEvent, root: HTMLElement) {
     selected?.addRange(range);
   }
   return text;
+}
+
+export function returnToGuide(r:import("./useReader.ts").Reader,selection:SelectionRef) {
+  const target={revision:selection.guideRevisionId,chat:selection.guideConversationId,turn:selection.turnId,
+    anchor:selection.guideAnchor,query:selection.text.slice(0,55).split("\n")[0]};
+  sessionStorage.setItem("guide-return:"+r.courseId,JSON.stringify(target));
+  r.setWorkspaceView("overview");
+  window.dispatchEvent(new Event("guide:return"));
 }
 export function requestPointer(detail: PointerRequest) {
   window.dispatchEvent(new CustomEvent("pointer:request", { detail }));

@@ -1,3 +1,6 @@
+import { guideDiscussionSeed } from "./guide-conversations.ts";
+import { learningSeed } from "./learning-background.ts";
+
 import { randomUUID } from "node:crypto";
 import type { Store } from "./store.ts";
 import { search } from "./search.ts";
@@ -106,14 +109,11 @@ export class ReadingService {
       course?.selectedDocumentIds || [doc.id];
     if (course && !documentIds.includes(doc.id))
       throw Error("请先在课程来源中选中这份课件，再询问 AI");
+    const guideId=parent?.selection.guideRevisionId || input.selection.guideRevisionId || (conversation?.kind==="guide" && input.selection.turnId ? this.store.turn(input.selection.turnId)?.snapshot.knowledgeRevisionId || conversation.guideRevisionId : undefined);
+    const revision = guideId ? this.store.get<import("../shared/types.ts").KnowledgeRevision>("knowledge",guideId) : undefined;
+    if(guideId && (!revision?.checkpoint || revision.courseId!==courseId))throw Error("所选版本不可用");
     const fromAnswer = input.selection.kind === "answer" && !!input.selection.turnId;
-    const base = parentContext?.turns ||
-      this.store
-        .all<Turn>("turn")
-        .filter(
-          (t) =>
-            t.conversationId === conversation?.id && t.state === "completed",
-        );
+    const base = parentContext?.turns || (conversation ? this.store.turnsOf(conversation.id).filter(t=>t.state==="completed") : []);
     const boundary = fromAnswer && !parent ? base.findIndex(t => t.id === input.selection.turnId) : -1;
     const parentTurns = parent ? this.turns(parent.id).filter(t => t.state === "completed") : [];
     const parentBoundary = fromAnswer && parent ? parentTurns.findIndex(t => t.id === input.selection.turnId) : parentTurns.length - 1;
@@ -123,7 +123,9 @@ export class ReadingService {
     ];
     const origin = parent ? parentTurns[parentBoundary] : fromAnswer ? base.find(t => t.id === input.selection.turnId) : base.at(-1);
     const parentSeed = parent?.readingSeed || parentContext?.readingSeed;
-    const readingSeed = parent
+    const readingSeed = !parent&&revision?.checkpoint
+      ? conversation?.kind==="guide" ? guideDiscussionSeed(this.store,conversation,revision,inherited) : learningSeed(revision.checkpoint)
+      : parent
       ? discussionCheckpoint(this.store, { ...parent, courseId, documentId: doc.id, readingSeed: parentSeed }, this.turns(parent.id), "reading", fromAnswer ? input.selection.turnId : undefined) || parentSeed
       : conversation
         ? discussionCheckpoint(this.store, conversation, base, "conversation", fromAnswer ? input.selection.turnId : undefined) || conversation.readingSeed || this.root?.(courseId, doc.id) || resolveReadingSeed(this.store, courseId, doc.id)
@@ -137,10 +139,10 @@ export class ReadingService {
       courseId,
       documentIds: [...documentIds],
       knowledgeRevisionId:
-        parentContext?.knowledgeRevisionId ||
+        parentContext?.knowledgeRevisionId || revision?.id ||
         (!course?.knowledgeStale ? course?.knowledgeRevisionId : undefined),
-      turns: structuredClone(inherited),
-      knowledgeSnapshot: structuredClone(parentContext?.knowledgeSnapshot || captureKnowledge(this.store, courseId, documentIds)),
+      turns: revision ? [] : structuredClone(inherited),
+      knowledgeSnapshot: revision ? undefined : structuredClone(parentContext?.knowledgeSnapshot || captureKnowledge(this.store, courseId, documentIds)),
       createdAt: new Date().toISOString(),
     };
     const session: ReadingSession = {
@@ -150,7 +152,7 @@ export class ReadingService {
       parentId: parent?.id,
       parentTitle: parent?.title,
       contextId: context.id,
-      selection: { ...input.selection, documentName: doc.name },
+      selection: { ...input.selection, guideRevisionId:revision?.id, documentName: revision?course?.name:doc.name },
       settings: parent
         ? { ...parent.settings, ...input.settings }
         : input.settings,

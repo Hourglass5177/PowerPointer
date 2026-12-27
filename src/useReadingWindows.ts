@@ -35,6 +35,7 @@ export function useReadingWindows(r: Reader) {
       activeDocumentId?: string;
       activePages?: number[];
       resultVersion: number;
+      guideProgress?: import("../shared/guide.ts").GuideProgress;
       reused?: number;
       chapters: Pick<KnowledgeChapter, "documentId" | "state" | "completed" | "failed" | "total">[];
     }[]
@@ -173,7 +174,7 @@ export function useReadingWindows(r: Reader) {
       body: JSON.stringify({
         id,
         parentId: request.parentId,
-        conversationId: r.conversationId || undefined,
+        conversationId: (request.onReference ? request.conversationId : r.conversationId) || undefined,
         courseId: r.courseId || undefined,
         selection: request.selection,
         settings: frozenSettings,

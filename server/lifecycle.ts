@@ -15,6 +15,15 @@ import type {
   Turn,
 } from "../shared/types.ts";
 
+function missingThread(message: string, threadId: string) {
+  const error = message.trim().toLowerCase();
+  const id = threadId.toLowerCase();
+  return error === `no rollout found for thread id ${id}` ||
+    /^(?:thread not found|unknown thread|thread does not exist)$/.test(error) ||
+    error === `thread not found: ${id}` || error === `unknown thread: ${id}` ||
+    error === `thread ${id} not found` || error === `thread ${id} does not exist`;
+}
+
 export class Lifecycle {
   private cleaning = new Set<string>();
   private cleanupWork?: Promise<
@@ -256,7 +265,7 @@ export class Lifecycle {
     for (const item of this.store.all<{ id: string }>("materialIndex")) if (!this.store.document(item.id)) this.store.remove("materialIndex", item.id);
     const cachedPages = path.join(this.store.dir, "page-images");
     if (existsSync(cachedPages)) for (const name of readdirSync(cachedPages)) {
-      const match = /^([a-f0-9]{64})-\d+\.png$/.exec(name);
+      const match = /^([a-f0-9]{64})-\d+(?:-300dpi)?\.png$/.exec(name);
       if (match && !this.store.document(match[1])) { try { unlinkSync(path.join(cachedPages, name)); } catch {} }
     }
     const images = new Set<string>();
@@ -340,13 +349,12 @@ export class Lifecycle {
       this.cleaning.add(r.id);
       try {
         await this.ai.connect();
-        await this.ai.rpc("thread/delete", { threadId: r.id });
+        await this.ai.rpc("thread/delete", { threadId: r.id }).catch((error: unknown) => {
+          if (!(error instanceof Error && missingThread(error.message, r.id))) throw error;
+        });
         this.store.remove("ownedThread", r.id);
       } catch (e) {
-        const error = (e as Error).message;
-        if (/not found|does not exist|unknown thread/i.test(error))
-          this.store.remove("ownedThread", r.id);
-        else this.store.put("ownedThread", { ...r, error });
+        this.store.put("ownedThread", { ...r, error: e instanceof Error ? e.message : String(e) });
       } finally {
         this.cleaning.delete(r.id);
         this.notify();

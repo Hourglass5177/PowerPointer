@@ -1,3 +1,4 @@
+import { guideTurnForView } from "../shared/guide-view.ts";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, existsSync } from "node:fs";
@@ -124,10 +125,12 @@ export class Store {
         "INSERT INTO records(kind,id,body) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
       )
       .run(kind, obj.id, JSON.stringify(obj));
+    if (kind==="turn") this.guideCache.delete(obj.id);
     if (this.sourceIndex) this.collectSources(obj);
     return obj;
   }
   remove(kind: string, id: string) {
+    if (kind==="turn") this.guideCache.delete(id);
     this.db.prepare("DELETE FROM records WHERE kind=? AND id=?").run(kind, id);
   }
   transaction<T>(fn: () => T): T {
@@ -139,6 +142,7 @@ export class Store {
       this.db.exec(depth ? `RELEASE SAVEPOINT nested_${depth}` : "COMMIT");
       return result;
     } catch (e) {
+      this.guideCache.clear();
       this.db.exec(depth ? `ROLLBACK TO SAVEPOINT nested_${depth}; RELEASE SAVEPOINT nested_${depth}` : "ROLLBACK");
       throw e;
     } finally {
@@ -161,6 +165,23 @@ export class Store {
   }
   turn(id: string) {
     return this.get<Turn>("turn", id);
+  }
+  hasTurns(id:string) {
+    return !!this.db.prepare("SELECT 1 FROM records WHERE kind='turn' AND json_extract(body,'$.conversationId')=? LIMIT 1").get(id);
+  }
+  // Stable objects allow the live delta encoder to skip unchanged answers.
+  private guideCache = new Map<string, Turn>();
+  guideView(id:string) {
+    const keys = this.db.prepare("SELECT id FROM records WHERE kind='turn' AND json_extract(body,'$.conversationId')=? ORDER BY rowid").all(id) as {id:string}[];
+    return keys.map(({id})=>{
+      let value=this.guideCache.get(id);
+      if(!value){
+        value=guideTurnForView(this.restoreSources(this.get<Turn>("turn",id)!));
+        if(this.guideCache.size>=160) this.guideCache.delete(this.guideCache.keys().next().value!);
+        this.guideCache.set(id,value);
+      }
+      return value;
+    });
   }
   turnsOf(conversationId: string): Turn[] {
     return (

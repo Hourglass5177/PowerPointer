@@ -353,6 +353,36 @@ test("保存临时探索后关闭仍保留正式证据，删除原会话不破�
     f.close();
   }
 });
+test("清理已缺失的模型线程时移除旧提示，保留连接和其他删除错误供重试", async () => {
+  const f = fixture();
+  try {
+    const id = randomUUID(), ownerId = randomUUID();
+    const missing = `no rollout found for thread id ${id}`;
+    f.store.put("ownedThread", { id, ownerId, error: missing });
+    let failure = "method not found";
+    const ai = {
+      connect: async () => {},
+      rpc: async (method: string, params: unknown) => {
+        assert.equal(method, "thread/delete");
+        assert.deepEqual(params, { threadId: id });
+        throw Error(failure);
+      },
+    };
+    const lifecycle = new Lifecycle(f.store, ai as unknown as Codex, () => {}, () => {});
+    for (const message of ["method not found", "permission denied", `no rollout found for thread id ${randomUUID()}`]) {
+      failure = message;
+      assert.deepEqual(await lifecycle.cleanupThreads(), [{ id, ownerId, error: message }]);
+    }
+    failure = missing;
+    assert.deepEqual(await lifecycle.cleanupThreads(), []);
+    assert.equal(f.store.get("ownedThread", id), undefined);
+    ai.connect = async () => { throw Error("executable not found"); };
+    lifecycle.own(id, ownerId);
+    assert.deepEqual(await lifecycle.cleanupThreads(), [{ id, ownerId, error: "executable not found" }]);
+  } finally {
+    f.close();
+  }
+});
 test("删除资料默认保留问答与冻结图像，标记旧来源；不删除硬盘原文件", () => {
   const f = fixture();
   try {

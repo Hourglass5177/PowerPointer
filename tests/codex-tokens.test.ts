@@ -33,3 +33,10 @@ test("服务未返回累计值或累计值回退时，退回使用本次请求�
   tokens.update({ last: usage(100, 10), total: usage(900, 90) });
   assert.deepEqual(tokens.update({ last: usage(5, 1), total: usage(5, 1) }), { input: 5, output: 1, total: 6 });
 });
+
+test("缓存命中量只统计本轮，包含在输入用量中", () => {
+  const tokens = new TurnTokens();
+  tokens.begin({ ...usage(1000, 20), cachedInputTokens: 650 });
+  assert.deepEqual(tokens.update({ last: { ...usage(100, 4), cachedInputTokens: 80 }, total: { ...usage(1100, 24), cachedInputTokens: 730 } }),
+    { input: 100, output: 4, total: 104, cachedInput: 80 });
+});

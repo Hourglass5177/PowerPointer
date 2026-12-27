@@ -27,6 +27,22 @@ export function evidencePacket(sources: Source[]) {
   return JSON.stringify({ documents, content: [...groups.values()] });
 }
 
+/** One document identifier per file. Keep every citation and keep image order explicit. */
+export function guidePacket(sources: Source[]) {
+  const documents = new Map<string, { id: string; name?: string; pages: { sourceId: string; page: number; text?: string; image?: number; sameTextAs?: string }[] }>();
+  const seen = new Map<string, string>();
+  let image = 0;
+  for (const source of sources) {
+    const doc = documents.get(source.documentId) || { id: source.documentId, name: source.documentName, pages: [] };
+    const same = source.text && seen.get(source.text);
+    doc.pages.push({ sourceId: source.id, page: source.page, ...(source.image ? { image: ++image } : {}),
+      ...(same ? { sameTextAs: same } : { text: source.text || undefined }) });
+    if (!same && source.text) seen.set(source.text, source.id);
+    documents.set(doc.id, doc);
+  }
+  return JSON.stringify([...documents.values()]);
+}
+
 /** Text capacity, not six-page teaching batches. Image-heavy files are bounded separately. */
 export function evidenceBatches(sources: Source[], maxCharacters: number, maxImages = Infinity, maxPages = Infinity): Source[][] {
   const chunks: Source[][] = []; let batch: Source[] = [], size = 0, images = 0;

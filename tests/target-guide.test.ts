@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { PDFDocument } from "pdf-lib";
+import { collectFinishedResults, DeferredTools } from "../server/deferred-tools.ts";
+import { guidePacket } from "../server/guidance-evidence.ts";
+import { readFileSync, readdirSync, writeFileSync, existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Store } from "../server/store.ts";
-import { TargetGuideReader, normalizeGuideLinks, parseGuidePlan } from "../server/target-guide.ts";
+import { planningOutline, selectEvidence, TargetGuideReader, normalizeGuideLinks, parseGuidePlan } from "../server/target-guide.ts";
 import { defaultGuidePresets, TARGET_GUIDE_VERSION } from "../shared/guide.ts";
 import { confirmMaterialPurpose, materialContext, materialSnapshots, saveMaterialNote } from "../server/material-context.ts";
 import { checkpoint, createReadingSession } from "../server/knowledge-sessions.ts";
@@ -40,8 +43,9 @@ function fixture(retryOptions: RetryOptions = { wait: async () => {}, random: ()
   const create = () => store.put<KnowledgeRevision>("knowledge", { id: randomUUID(), kind: "guide", cacheVersion: TARGET_GUIDE_VERSION, courseId: course.id, documentIds: docs.map(d => d.id), state: "building", pages: [], chapters: [], total: 9, summary: "", createdAt: new Date().toISOString(), settings: { model: "test", connectionId: "codex", webSearch: false }, guide: { preset: { ...structuredClone(defaultGuidePresets[0]), images: "text" }, materials: materialSnapshots(store, docs.map(d => d.id), course.id) } });
   const indexer = async (_store: Store, id: string) => ({ id, version: 1, outline: [], pages: [1, 2, 3].map(page => ({ page, heading: "概念", characters: 120, images: 0, drawings: 0, formula: false, visual: false })) });
   const updates: KnowledgeRevision[] = [];
-  const reader = new TargetGuideReader(store, factory, r => { updates.push(structuredClone(r)); return store.put("knowledge", r); }, indexer, retryOptions);
-  return { store, dir, docs, course, calls, create, reader, updates, peak: () => max, review(fn: typeof reviewIssues) { reviewIssues = fn; }, before(fn: typeof before) { before = fn; }, after(fn: typeof after) { after = fn; }, clean() { store.close(); assert.ok(path.resolve(dir).startsWith(path.join(os.tmpdir(), "target-guide-"))); rmSync(dir, { recursive: true, force: true }); } };
+  const progress: import("../shared/guide.ts").GuideProgress[] = [];
+  const reader = new TargetGuideReader(store, factory, r => { updates.push(structuredClone(r)); return store.put("knowledge", r); }, indexer, retryOptions, live => progress.push(structuredClone(live)));
+  return { store, dir, docs, course, calls, create, reader, updates, progress, peak: () => max, review(fn: typeof reviewIssues) { reviewIssues = fn; }, before(fn: typeof before) { before = fn; }, after(fn: typeof after) { after = fn; }, clean() { store.close(); assert.ok(path.resolve(dir).startsWith(path.join(os.tmpdir(), "target-guide-"))); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 test("超时只重试失败批次，已完成的资料和同文件前一批不重跑", async () => {
@@ -232,5 +236,122 @@ test("新预设在 Codex 与 API 使用相同系统要求，同阶段复用工�
     }
     assert.equal(spawned, 1); assert.equal(closed, 1); assert.equal(new Set(systems).size, 1);
     assert.ok(systems[0].includes(defaultGuidePresets[0].prompt)); assert.ok(prompts.every(p => !p.includes(defaultGuidePresets[0].prompt)));
+  } finally { f.clean(); }
+});
+
+test("自动配图保留扫描、公式、考题及全文，模板背景不触发整章配图", () => {
+  const f = fixture();
+  try {
+    const rev = f.create(), id = f.docs[0].id;
+    const sources = Array.from({ length: 120 }, (_, i) => ({ id: "p" + i, documentId: id, page: i + 1, text: "文字".repeat(60) }));
+    const index = { id, version: 2, outline: [], pages: sources.map(s => ({ page: s.page, visual: true, images: 2, drawings: 45,
+      characters: s.page === 1 ? 0 : 120, formula: s.page === 2, heading: s.page === 3 ? "拓扑图" : s.text })) };
+    const task = { id, documentId: id, title: "课件", focus: "", pages: [3], state: "queued" as const };
+    rev.guide!.preset.images = "auto";
+    const selected = selectEvidence(sources, index, task, rev);
+    assert.equal(selected.length, 120);
+    assert.deepEqual(selected.filter(s => s.image).map(s => s.page), [1, 2, 3]);
+    assert.ok(JSON.stringify(planningOutline(index)).length < 1200);
+    const packet = JSON.parse(guidePacket(selected));
+    assert.equal(packet[0].pages.length, 120);
+    assert.equal(packet[0].pages[2].image, 3); assert.equal(packet[0].pages[2].sameTextAs, "p0");
+    assert.equal(packet[0].pages[119].sourceId, "p119");
+    rev.guide!.materials[0].purpose = "exam";
+    assert.ok(selectEvidence(sources, index, task, rev).every(s => s.image));
+    rev.guide!.preset.images = "text";
+    assert.ok(selectEvidence(sources, index, task, rev).every(s => !s.image));
+  } finally { f.clean(); }
+});
+
+test("未发送的旧配图计划在继续时重算，保留规划，流式用量只统计增量", async () => {
+  const f = fixture();
+  try {
+    const rev = f.create(), session = createReadingSession(f.store, f.course.id, [f.docs[0].id], rev.settings, "资料", 3);
+    session.turns = [{ key: "evidence:0", id: randomUUID(), sources: [], state: "failed", images: ["old.png"], prompt: "旧批次", answer: "", pages: [] }];
+    session.threadId = "never-sent"; f.store.put("knowledgeSession", session);
+    f.store.put("targetEvidencePlan", { id: session.id, keys: ["evidence:0"], batches: [[{ id: "old", page: 1, image: true }]] });
+    rev.tasks = f.docs.map((doc, i) => ({ id: doc.id, documentId: doc.id, title: doc.name, state: "queued", focus: "", pages: [], sessionId: i ? undefined : session.id }));
+    f.store.put("knowledge", rev);
+    f.before((sid, input) => {
+      if (sid === session.id) {
+        assert.equal(f.store.get<KnowledgeReadSession>("knowledgeSession", sid)?.threadId, undefined);
+        assert.equal(input.sources?.length, 3); assert.ok(input.sources?.every(s => !s.image));
+        input.onProgress!({ activity: "thinking", usage: { input: 10, output: 1, cachedInput: 5 } });
+        input.onProgress!({ activity: "writing", characters: 36, usage: { input: 20, output: 6, cachedInput: 8 } });
+      }
+    });
+    await f.reader.run(rev.id, new AbortController().signal);
+    assert.ok(!f.calls.some(c => c.input.key === "plan"));
+    assert.ok(f.progress.some(p => p.active.some(w => w.characters === 36) && p.completed === 0));
+    const result = f.store.get<KnowledgeRevision>("knowledge", rev.id)!;
+    assert.equal(result.state, "completed", result.error);
+    assert.deepEqual(result.guideUsage, { input: 20, output: 6, cachedInput: 8 });
+  } finally { f.clean(); }
+});
+
+test("规划禁用工具，临时配图在成功和中断后均清除，不重复发送旧批次", async () => {
+  const f = fixture(), seen: string[] = [];
+  const config = { applicationPolicy: () => ({}), resolve: async (settings: object) => ({ settings, connection: { id: "codex", protocol: "codex" }, model: { model: "test" } }), usage: () => {} } as unknown as AIConfig;
+  let fail = false;
+  const runtime = new PersistentKnowledgeRuntime(f.store, config, new Scheduler(), { worker: () => ({
+    thread: async (_m: string, id?: string, options?: import("../server/codex.ts").AIOptions) => { assert.equal(id, undefined); seen.push(options!.agentTools ? "tools" : "plan"); return randomUUID(); },
+    run: async (_tid: string, _text: string, files: string[]) => {
+      if (files.length) {
+        const bytes = readFileSync(files[0]); assert.equal(bytes.readUInt32BE(16), 1440);
+        if (fail) throw Error("interrupted");
+      }
+      return { status: "completed", text: "完成" };
+    }, shutdown: async () => {},
+  } as unknown as Codex) });
+  try {
+    const doc = f.docs[0], pdf = await PDFDocument.create(); pdf.addPage([400,300]);
+    mkdirSync(path.join(f.dir, "pdfs"), { recursive: true });
+    writeFileSync(path.join(f.dir, "pdfs", doc.id + ".pdf"), await pdf.save());
+    const s = createReadingSession(f.store, f.course.id, [doc.id], { model: "test" }, "测试", 1);
+    s.level = "document"; s.guide = f.create().guide; s.guide!.preset.images = "auto"; f.store.put("knowledgeSession", s);
+    const input = { guideStep: true, prompt: "测试", sources: [{ id: "p1", documentId: doc.id, text: "", page: 1, image: true }] };
+    const signal = new AbortController().signal;
+    await runtime.read(s.id, { key: "plan", prompt: "规划", guideStep: true }, signal);
+    const done = await runtime.read(s.id, { key: "evidence:0", ...input }, signal);
+    assert.equal(done.imageCount, 1); assert.deepEqual(done.images, []);
+    fail = true;
+    await assert.rejects(runtime.read(s.id, { key: "evidence:1", ...input }, signal), /interrupted/);
+    assert.deepEqual(seen, ["plan", "tools", "tools"]);
+    assert.deepEqual(readdirSync(path.join(f.dir, "attachments")), []);
+    assert.ok(!existsSync(path.join(f.dir, "page-images")));
+  } finally { await runtime.close(); f.clean(); }
+});
+
+test("总览快速查阅直接返回，清理只移除已结束任务的工具缓存", async () => {
+  const f = fixture();
+  try {
+    const signal = new AbortController().signal;
+    const session = createReadingSession(f.store, f.course.id, [f.docs[0].id], {}, "测试", 1);
+    const broker = { specs: [{ name: "read", description: "", inputSchema: {} }], call: async () => ({ text: "内容" }) };
+    const transient = new DeferredTools(f.store, session.id, broker, () => signal, undefined, true);
+    assert.equal((await transient.call("read", {}, "a", signal)).text, "内容");
+    await transient.dispose(); assert.equal(f.store.all("toolResult").length, 0);
+    const old = new DeferredTools(f.store, session.id, broker, () => signal);
+    const receipt = JSON.parse((await old.call("read", {}, "b", signal)).text);
+    await old.call("read_tool_result", { id: receipt.id }, "poll", signal);
+    collectFinishedResults(f.store); assert.equal(f.store.all("toolResult").length, 1);
+    session.turns = [{ key: "plan", id: "t", images: [], sources: [], pages: [], state: "completed", prompt: "", answer: "已有结果" }];
+    f.store.put("knowledgeSession", session); collectFinishedResults(f.store);
+    assert.equal(f.store.all("toolResult").length, 0);
+    assert.deepEqual(readdirSync(path.join(f.dir, "tool-results")), []);
+    assert.equal(f.store.get<KnowledgeReadSession>("knowledgeSession", session.id)?.turns[0].answer, "已有结果");
+  } finally { f.clean(); }
+});
+
+test("连续审稿给出同一问题时暂停并保留最新草稿", async () => {
+  const f = fixture();
+  try {
+    f.review(() => ["第三章缺少例子"]);
+    const rev = f.create();
+    await f.reader.run(rev.id, new AbortController().signal);
+    const saved = f.store.get<KnowledgeRevision>("knowledge", rev.id)!;
+    assert.equal(saved.state, "paused"); assert.ok(saved.summary.includes("修订稿"));
+    assert.equal(f.calls.filter(c => c.input.key.startsWith("guide:teaching-repair")).length, 1);
+    assert.equal(f.store.get<Course>("course", f.course.id)?.knowledgeRevisionId, undefined);
   } finally { f.clean(); }
 });

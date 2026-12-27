@@ -38,7 +38,7 @@ export function useNotes(r: Reader, revision: number) {
   };
   const open = (id: string) => { setSelected(id); setDeleted(false); };
   const create = async (input: { title?: string; text?: string; anchor?: SelectionRef; turnId?: string; originKind?: "turn" | "readingTurn" } = {}) => {
-    const note = await api<LearningNote>("/notes", { method: "POST", body: JSON.stringify({ id: crypto.randomUUID(), ...(input.turnId ? {} : { courseId: r.courseId || undefined, documentId: r.docId || undefined, anchor: input.anchor || (r.doc ? { id: crypto.randomUUID(), kind: "text", documentId: r.doc.id, documentName: r.doc.name, page: r.doc.page, rotation: r.doc.rotation, text: "" } : undefined) }), ...input }) });
+    const note = await api<LearningNote>("/notes", { method: "POST", body: JSON.stringify({ id: crypto.randomUUID(), ...(input.turnId ? {} : { courseId: r.courseId || undefined, documentId: input.anchor?.documentId || r.docId || undefined, anchor: input.anchor || (r.doc ? { id: crypto.randomUUID(), kind: "text", documentId: r.doc.id, documentName: r.doc.name, page: r.doc.page, rotation: r.doc.rotation, text: "" } : undefined) }), ...input }) });
     if (receive(note)) { setDeleted(false); setSelected(note.id); }
     return note;
   };

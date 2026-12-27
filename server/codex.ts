@@ -46,9 +46,10 @@ export type AIOptions = {
   effort?: string;
 };
 
-type TokenCount = { inputTokens: number; outputTokens: number; totalTokens: number };
+type TokenCount = { inputTokens: number; cachedInputTokens?: number; outputTokens: number; totalTokens: number };
 const spent = (now: TokenCount, before: TokenCount): TokenCount => ({
   inputTokens: now.inputTokens - before.inputTokens,
+  ...(now.cachedInputTokens !== undefined && before.cachedInputTokens !== undefined ? { cachedInputTokens: now.cachedInputTokens - before.cachedInputTokens } : {}),
   outputTokens: now.outputTokens - before.outputTokens,
   totalTokens: now.totalTokens - before.totalTokens,
 });
@@ -71,7 +72,7 @@ export class TurnTokens {
       const grown = spent(total, this.start);
       if (grown.totalTokens >= last.totalTokens) used = grown;
     }
-    return { input: used.inputTokens, output: used.outputTokens, total: used.totalTokens };
+    return { input: used.inputTokens, output: used.outputTokens, total: used.totalTokens, ...(used.cachedInputTokens !== undefined ? { cachedInput: used.cachedInputTokens } : {}) };
   }
 }
 // Wire fields checked against codex-cli 0.162.0-alpha.17.2 generate-ts --experimental.
@@ -657,7 +658,7 @@ export class Codex extends EventEmitter {
       error?: string;
       activity?: ToolActivity;
       sources?: Source[];
-      tokenUsage?: { input: number; output: number; total: number };
+      tokenUsage?: { input: number; output: number; total: number; cachedInput?: number };
     }) => void,
     signal?: AbortSignal,
     options: AIOptions & { model?: string } = {},
