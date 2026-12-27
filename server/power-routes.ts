@@ -1,3 +1,4 @@
+import { conversationHistory } from "./history.ts";
 import { guideForView } from "../shared/guide-view.ts";
 import type { Express } from "express";
 import { materialContext, saveMaterialNote } from "./material-context.ts";
@@ -182,6 +183,10 @@ export function powerRoutes(
       doc = String(req.query.documentId || ""),
       query = String(req.query.q || "")
         .toLocaleLowerCase();
+    if (req.query.view === "history") {
+      res.json(conversationHistory(store, courseId, doc, query));
+      return;
+    }
     res.json(
       store
         .all<Conversation>("conversation")

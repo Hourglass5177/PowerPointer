@@ -59,14 +59,27 @@ const revision = {
   total: 10,
   settings: {},
 };
+const models = ["base", "advanced"].map((model) => ({
+  model, connectionId: "codex", displayName: "测试模型 " + model, isDefault: model === "base",
+  defaultReasoningEffort: "high",
+  supportedReasoningEfforts: ["low", "high"].map((reasoningEffort) => ({ reasoningEffort, description: "" })),
+}));
+const history = {
+  ...chat, id: "discussion", kind: "chat", title: "什么是请求分页？", turnCount: 2,
+  documents: [{ id: doc.id, name: doc.name, page: 8 }, { id: "deleted", name: "补充资料.pdf", page: 3 }],
+};
 const browser = await chromium.launch({ headless: true, executablePath });
 try {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
+  const generations = [];
+  let revisions = [revision];
   let refresh;
   await page.routeWebSocket("**/api/live", (socket) =>
     socket.onMessage((message) => {
       const { type, id, channel } = JSON.parse(message);
+      if (type === "subscribe" && channel === "/api/ai/events")
+        socket.send(JSON.stringify({ id, data: { changedAt: Date.now() } }));
       if (type === "subscribe" && channel === "/api/conversations/chat/events") {
         refresh = (question) => socket.send(JSON.stringify({ id, data: [{ ...turn, question }] }));
         refresh("查看出处");
@@ -83,14 +96,27 @@ try {
     if (url.origin !== "https://guide.test") return route.abort();
     if (url.pathname === "/") return route.fulfill({ path: path.join(dist, "index.html") });
     if (url.pathname.startsWith("/assets/")) return route.fulfill({ path: path.join(dist, url.pathname) });
+    if (url.pathname === "/api/courses/course/knowledge" && route.request().method() === "POST") {
+      generations.push(route.request().postDataJSON());
+      return route.fulfill({ json: revision });
+    }
     const data = {
       "/api/bootstrap": { csrf: "test" },
       "/api/auth": { authenticated: true },
-      "/api/courses/course/knowledge": [revision],
+      "/api/courses/course/knowledge": revisions,
+      "/api/models": models,
       "/api/documents": [doc],
       "/api/courses": [course],
-      "/api/conversations": url.searchParams.get("kind") === "guide" ? [chat] : [],
-      "/api/ai/config": { connections: [], assistants: [], preferences: { favorites: [], recent: [] } },
+      "/api/conversations": url.searchParams.get("kind") === "guide" ? [chat]
+        : url.searchParams.get("view") === "history" ? [history] : [],
+      "/api/conversations/discussion/turns": [
+        { ...turn, question: "什么是请求分页？", snapshot: { ...turn.snapshot, documentId: doc.id, page: 4 } },
+      ],
+      "/api/ai/config": {
+        connections: [{ id: "codex", name: "Codex", protocol: "codex", enabled: true, models }],
+        assistants: [],
+        preferences: { favorites: [], recent: [], names: {}, defaultConnectionId: "codex" },
+      },
       "/api/ai/guide-presets": [{ id: "exam", name: "速通", settings: {}, images: "auto" }],
     };
     return route.fulfill({ json: data[url.pathname] || [] });
@@ -113,7 +139,24 @@ try {
   await page.getByText("打开后更新", { exact: true }).waitFor();
   const composer = page.locator(".guide-composer textarea");
   await composer.fill("未发送的草稿");
-  await page.getByRole("button", { name: "更新总览", exact: true }).click();
+  const update = page.getByRole("button", { name: "更新总览", exact: true });
+  await update.click();
+  await composer.fill("梳理章节关系");
+  await composer.press("Enter");
+  await composer.pressSequentially("TCP");
+  await update.click();
+  await page.locator(".guide-rail").waitFor({ state: "detached" });
+  assert.equal(generations.length, 0);
+  const chooseModel = page.getByLabel("模型与连接", { exact: true });
+  const effort = page.getByLabel("思考强度", { exact: true });
+  const web = page.getByRole("checkbox", { name: "联网", exact: true });
+  await chooseModel.selectOption("codex::advanced");
+  await effort.selectOption("low");
+  await web.uncheck();
+  await update.click();
+  assert.equal(await composer.inputValue(), "梳理章节关系\nTCP");
+  assert.equal(await effort.inputValue(), "low");
+  assert.equal(await web.isChecked(), false);
   await page.getByRole("button", { name: "返回问答" }).click();
   assert.equal(await composer.inputValue(), "未发送的草稿");
   await page.getByRole("button", { name: "新对话", exact: true }).click();
@@ -132,6 +175,36 @@ try {
     assert.match(await page.locator(".guide-quote").innerText(), /总览/);
     await page.getByRole("button", { name: "关闭侧栏" }).click();
   }
+  await update.click();
+  await page.getByRole("button", { name: "生成新稿" }).click();
+  await page.waitForFunction(() => !localStorage.getItem("guide-draft:generate:course"));
+  assert.equal(generations.length, 1);
+  assert.equal(generations[0].learnerRequest, "梳理章节关系\nTCP");
+  assert.equal(generations[0].model, "advanced");
+  assert.equal(generations[0].reasoningEffort, "low");
+  assert.equal(generations[0].webSearch, false);
+  assert.equal(generations[0].presetId, "exam");
+  revisions = [];
+  await page.reload();
+  await page.locator(".guide-start .guide-setup").waitFor();
+  await page.waitForFunction(() => document.querySelector('.guide-setup [aria-label="模型与连接"]')?.value === "codex::advanced");
+  assert.equal(await effort.inputValue(), "low");
+  assert.equal(await web.isChecked(), false);
+  await composer.fill("先解释基本概念");
+  await composer.press("Control+Enter");
+  await page.waitForFunction(() => !localStorage.getItem("guide-draft:generate:course"));
+  assert.equal(generations.length, 2);
+  assert.equal(generations[1].learnerRequest, "先解释基本概念");
+  await page.getByRole("button", { name: "历史", exact: true }).click();
+  const row = page.locator(".library-history-row");
+  await row.getByText(doc.name, { exact: true }).waitFor();
+  assert.ok(await row.getByText("第 8 页", { exact: true }).isVisible());
+  assert.ok(await row.getByRole("button", { name: /补充资料/ }).isDisabled());
+  await row.locator(".history-summary").click();
+  await page.locator(".history-view").getByText("第 4 页", { exact: true }).waitFor();
+  const jump = page.waitForRequest((req) => req.method() === "PATCH" && req.url().endsWith("/documents/" + doc.id));
+  await page.locator(".history-view .history-file").click();
+  assert.equal((await jump).postDataJSON().page, 4);
 } finally {
   await browser.close();
 }

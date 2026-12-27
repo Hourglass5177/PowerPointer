@@ -1099,6 +1099,16 @@
   overflow-wrap: anywhere;
   line-height: 1.5;
 }
+.history-select > .chat-history-document {
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: normal;
+  margin-top: 4px;
+}
+.chat-history-document svg {
+  flex: none;
+}
 .history-select small {
   display: -webkit-box;
   -webkit-line-clamp: 2;

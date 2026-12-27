@@ -526,6 +526,16 @@ export function useReader() {
       }),
     }).catch((e) => setError(e.message));
   };
+  const openHistorySource = (courseId: string | undefined, documentId: string, page?: number, rect?: Rect, rects?: Rect[]) => {
+    const course = courses.find((c) => c.id === courseId && c.documentIds.includes(documentId));
+    const doc = documents.find((d) => d.id === documentId);
+    if (doc) {
+      setCourseId(course?.id || "");
+      // An explicit history jump takes priority over the course's last reading position.
+      setRestoredCourse(course?.id || "");
+    }
+    navigateSource(Math.max(1, Math.min(page || doc?.page || 1, doc?.pages || 1)), documentId, rect, rects);
+  };
   const addReference = async (selection: SelectionRef) => {
     const saved = await api<SelectionRef>("/selections", {
       method: "POST",
@@ -612,6 +622,7 @@ export function useReader() {
     setPointerMode,
     sourceHighlight,
     navigateSource,
+    openHistorySource,
     addReference,
     removeReference,
     deleteConversation,

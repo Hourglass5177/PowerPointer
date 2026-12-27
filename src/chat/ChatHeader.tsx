@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Reader } from "../useReader.ts";
 import type { Conversation } from "../../shared/types.ts";
+import { historyDocuments, historyPage, type HistoryEntry } from "../../shared/history.ts";
 import { api } from "../api.ts";
 import { Icon, Tool } from "../controls.tsx";
 import { ReadingSeedLabel } from "../ReadingSeedLabel.tsx";
@@ -22,9 +23,7 @@ export function ChatHeader({
 }) {
   const [query, setQuery] = useState(""),
     [archived, setArchived] = useState(false),
-    [results, setResults] = useState<(Conversation & { matchText?: string })[]>(
-      [],
-    ),
+    [results, setResults] = useState<HistoryEntry[]>([]),
     [renameId, setRenameId] = useState(""),
     [name, setName] = useState(""),
     [loading, setLoading] = useState(false);
@@ -35,7 +34,7 @@ export function ChatHeader({
     void r.refreshConversations().catch(() => {});
   }, [history]);
   useEffect(() => {
-    if (!query.trim()) {
+    if (!history || (!r.courseId && !query.trim())) {
       setResults(r.conversations);
       setLoading(false);
       return;
@@ -43,8 +42,8 @@ export function ChatHeader({
     let cancelled = false;
     setLoading(true);
     const timer = setTimeout(() => {
-      void api<(Conversation & { matchText?: string })[]>(
-        `${r.conversationListUrl}${r.conversationListUrl.includes("?") ? "&" : "?"}q=${encodeURIComponent(query)}`,
+      void api<HistoryEntry[]>(
+        `${r.conversationListUrl}${r.courseId ? "&view=history&" : "?"}q=${encodeURIComponent(query)}`,
       )
         .then((list) => {
           if (!cancelled) setResults(list);
@@ -55,12 +54,12 @@ export function ChatHeader({
         .finally(() => {
           if (!cancelled) setLoading(false);
         });
-    }, 180);
+    }, query ? 180 : 0);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, r.conversations, r.conversationListUrl]);
+  }, [history, query, r.conversations, r.conversationListUrl]);
   const startRename = (c: Conversation) => {
     setRenameId(c.id);
     setName(c.title);
@@ -149,7 +148,7 @@ export function ChatHeader({
             <input
               ref={search}
               aria-label="搜索会话标题与消息"
-              placeholder="搜索标题与消息"
+              placeholder={r.courseId ? "搜索课件、标题与消息" : "搜索标题与消息"}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -220,6 +219,12 @@ export function ChatHeader({
                       <span>
                         {c.pinned && <Icon name="pin" size={13} />}
                         {c.title}
+                      </span>
+                      <span className="chat-history-document">
+                        <Icon name="file" size={14} />
+                        {historyDocuments(c, r.documents).map((file) =>
+                          [r.course?.displayNames?.[file.id] || file.name, historyPage(file.page)].filter(Boolean).join(" · ")
+                        ).join("、")}
                       </span>
                       <small>
                         {c.matchText ||
