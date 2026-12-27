@@ -64,6 +64,7 @@
   min-height: 31px;
 }
 .guide-reader button[aria-pressed="true"],
+.guide-customize[aria-expanded="true"],
 .guide-actions button[aria-expanded="true"],
 .guide-nav-slot button:is([aria-pressed="true"], [aria-current]) {
   color: var(--accent);
@@ -377,12 +378,101 @@
 .guide-scope b {
   margin-right: 10px;
 }
-.guide-options .guide-model-control {
-  width: 100%;
+.guide-models,
+.guide-effort,
+.guide-web,
+.guide-request-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
   min-width: 0;
 }
-.guide-options .guide-model-control select {
-  width: 100%;
+.guide-models {
+  gap: 6px 12px;
+  flex-wrap: wrap;
+}
+.guide-head .guide-models {
+  padding-right: 14px;
+  border-right: 1px solid var(--line);
+  margin-right: 4px;
+}
+.guide-head .guide-customize {
+  color: var(--accent);
+  font-weight: 500;
+}
+.guide-models select {
+  min-width: 0;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  padding: 4px;
+  cursor: pointer;
+  height: 29px;
+}
+.guide-models > select {
+  flex: 1 1 106px;
+  max-width: 220px;
+}
+.guide-head .guide-models > select {
+  width: 152px;
+  flex: 1 1 116px;
+}
+.guide-web {
+  cursor: pointer;
+  min-height: 30px;
+  color: var(--text);
+}
+.guide-web input {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+}
+.guide-composer .guide-models {
+  border-top: 1px solid var(--line);
+  padding-top: 9px;
+  margin-top: 8px;
+}
+.guide-request-heading {
+  justify-content: space-between;
+  min-height: 34px;
+}
+.guide-request-heading label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.guide-request-heading span {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+  margin-left: 3px;
+}
+.guide-request-heading button {
+  color: var(--accent);
+  padding: 4px 6px;
+}
+.guide-reader .guide-setup {
+  padding: 16px;
+}
+.guide-setup .guide-options {
+  margin-bottom: 10px;
+  padding-top: 0;
+  justify-content: space-between;
+  gap: 6px;
+}
+.guide-reader .guide-setup textarea {
+  min-height: 120px;
+}
+.guide-setup .guide-actions {
+  margin-top: 14px;
+  color: var(--muted);
+}
+.guide-setup .primary {
+  padding-inline: 16px;
+  font-size: 13px;
 }
 .guide-quote {
   padding: 4px 8px;
@@ -562,6 +652,15 @@
   }
   .guide-paper {
     padding: 24px 22px 78px;
+  }
+}
+@container overview (max-width:760px) {
+  .guide-head .guide-models {
+    order: 1;
+    flex-basis: 100%;
+    padding: 0 5px;
+    border: 0;
+    gap: 4px 8px;
   }
 }
 @container overview (max-width:640px) {

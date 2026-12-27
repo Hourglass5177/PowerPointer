@@ -3,7 +3,7 @@ import type { Reader } from "./useReader.ts";
 import type { Overview } from "./useOverview.ts";
 import type { GuideChat } from "./useGuideChat.ts";
 import { guideStyles, type GuideStyle } from "../shared/guide-view.ts";
-import { defaultEffort, effortLabel, modelEfforts } from "../shared/ai.ts";
+import { effortLabel, modelEfforts } from "../shared/ai.ts";
 import { aiErrorMessage } from "../shared/ai-errors.ts";
 import type { KnowledgeRevision, Turn } from "../shared/types.ts";
 import { BufferedTextarea } from "./BufferedInput.tsx";
@@ -13,6 +13,37 @@ import { GuideText, useLocation, jumpTo } from "./GuideText.tsx";
 import { TurnStatus } from "./chat/TurnStatus.tsx";
 
 export type GuideProps = { r: Reader; o: Overview; chat: GuideChat };
+export function GuideModelControls({ r, o }: Pick<GuideProps, "r" | "o">) {
+  const efforts = modelEfforts(o.model);
+  return (
+    <div className="guide-models" role="group" aria-label="模型设置">
+      <ModelSelect models={r.models} value={o.settings} ai={r.ai} onChange={o.changeSettings} />
+      <label className="guide-effort">
+        思考强度
+        <select
+          aria-label="思考强度"
+          disabled={!efforts.length}
+          value={o.settings.reasoningEffort || ""}
+          onChange={(e) => o.changeSettings({ reasoningEffort: e.target.value })}
+        >
+          {!efforts.length && <option value="">默认</option>}
+          {efforts.map((v) => (
+            <option key={v} value={v}>{effortLabel(v)}</option>
+          ))}
+        </select>
+      </label>
+      <label className="guide-web" title={o.settings.webSearch ? "允许联网补充资料" : "仅使用所选资料"}>
+        <input
+          type="checkbox"
+          checked={!!o.settings.webSearch}
+          onChange={(e) => o.changeSettings({ webSearch: e.target.checked })}
+        />
+        联网
+      </label>
+    </div>
+  );
+}
+
 export function GuideInput({
   r,
   o,
@@ -22,22 +53,19 @@ export function GuideInput({
 }: { input: RefObject<HTMLTextAreaElement | null>; onSent: () => void } & GuideProps) {
   const { draft, generateMode: gen } = c;
   const need = !o.model || (o.settings.connectionId === "codex" && !r.auth.authenticated);
-  const [panel, setPanel] = useState<"scope" | "model">();
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const lastRequest = o.task?.guide?.learnerRequest || o.current?.guide?.learnerRequest;
   useEffect(() => {
-    setPanel(undefined);
+    setScopeOpen(false);
   }, [gen, c.conversationId]);
   const invalid = draft.scope?.some((id) => !o.selected.includes(id));
   const blocked =
     c.busy ||
-    c.loading ||
+    (!gen && c.loading) ||
     o.busy ||
     need ||
     !o.selected.length ||
     (gen ? !o.readyToGenerate : !!c.active || !draft.text.trim() || !!invalid || draft.scope?.length === 0);
-  const changeWeb = (value: boolean) => {
-    o.setSettings((s) => ({ ...s, webSearch: value }));
-    localStorage.setItem("overview-web", String(value));
-  };
   useLayoutEffect(() => {
     const el = input.current;
     if (el) {
@@ -47,11 +75,11 @@ export function GuideInput({
   }, [draft.text, c.draftKey]);
   return (
     <form
-      className="guide-composer"
+      className={gen ? "guide-composer guide-setup" : "guide-composer"}
       onSubmit={(e) => {
         e.preventDefault();
         if (!blocked) {
-          setPanel(undefined);
+          setScopeOpen(false);
           onSent();
           void c.send();
         }
@@ -92,41 +120,24 @@ export function GuideInput({
           </button>
         </div>
       )}
-      {panel === "model" && (
-        <div className="guide-options">
-          <div className="guide-model-control">
-            <ModelSelect
-              models={r.models}
-              value={o.settings}
-              ai={r.ai}
-              onChange={(value) => o.setSettings((s) => ({ ...s, ...value }))}
-            />
-          </div>
-          <label>
-            思考强度
-            <select
-              value={o.settings.reasoningEffort || defaultEffort(o.model)}
-              onChange={(e) => o.setSettings((s) => ({ ...s, reasoningEffort: e.target.value }))}
+      {gen && (
+        <div className="guide-request-heading">
+          <label htmlFor="guide-requirements">生成要求 <span>选填</span></label>
+          {lastRequest && !draft.text && (
+            <button
+              type="button"
+              title={lastRequest}
+              onClick={() => {
+                c.change({ text: lastRequest });
+                input.current?.focus();
+              }}
             >
-              <option value="">模型默认</option>
-              {modelEfforts(o.model).map((v) => (
-                <option key={v} value={v}>
-                  {effortLabel(v)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={!!o.settings.webSearch}
-              onChange={(e) => changeWeb(e.target.checked)}
-            />
-            联网补充
-          </label>
+              沿用上次要求
+            </button>
+          )}
         </div>
       )}
-      {panel === "scope" && !gen && (
+      {scopeOpen && !gen && (
         <div className="guide-scope">
           <div>
             <b>仅限这次提问</b>
@@ -166,11 +177,12 @@ export function GuideInput({
       <BufferedTextarea
         key={c.draftKey}
         ref={input}
-        rows={gen ? 4 : 1}
+        id={gen ? "guide-requirements" : undefined}
+        rows={gen ? 5 : 1}
         aria-label={gen ? "总览补充要求" : "总览对话输入"}
         placeholder={
           gen
-            ? "补充你的基础、学习目标和时间安排（可选）"
+            ? "例如，我有两天时间复习。请先梳理章节之间的联系，再标出最值得精读的课件和页码。"
             : draft.quote
               ? "想了解这段话的哪一点？"
               : "提问，或告诉我想怎样修改总览…"
@@ -183,23 +195,15 @@ export function GuideInput({
           el.style.height = Math.min(el.scrollHeight, 150) + "px";
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!gen || e.ctrlKey || e.metaKey)) {
             e.preventDefault();
             e.currentTarget.form?.requestSubmit();
           }
         }}
       />
+      <GuideModelControls r={r} o={o} />
       <div className="guide-actions">
-        <button
-          type="button"
-          aria-label="模型与联网设置"
-          aria-expanded={panel === "model"}
-          title={o.model?.displayName || "模型与联网设置"}
-          onClick={() => setPanel(panel === "model" ? undefined : "model")}
-        >
-          <Icon name="tools" size={16} />
-          {gen && "模型设置"}
-        </button>
+        {gen && <span>Ctrl + Enter 生成</span>}
         {!gen && (
           <>
             <select
@@ -215,8 +219,8 @@ export function GuideInput({
             </select>
             <button
               type="button"
-              aria-expanded={panel === "scope"}
-              onClick={() => setPanel(panel === "scope" ? undefined : "scope")}
+              aria-expanded={scopeOpen}
+              onClick={() => setScopeOpen(!scopeOpen)}
             >
               {draft.scope ? draft.scope.length + " 份资料" : "全部资料"}
             </button>
@@ -229,7 +233,7 @@ export function GuideInput({
           </button>
         ) : (
           <button type="submit" className="primary" disabled={blocked}>
-            {gen ? "生成总览" : "发送"}
+            {gen ? (o.current ? "生成新稿" : "生成总览") : "发送"}
             <Icon name="send" size={14} />
           </button>
         )}

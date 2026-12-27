@@ -53,9 +53,7 @@ export function useGuideChat(r: Reader, o: Overview, readConversation: boolean) 
         extra = JSON.parse(localStorage.getItem("guide-refs:" + key) || "{}");
       } catch {}
       drafts.current.set(key, {
-        text:
-          localStorage.getItem("guide-draft:" + key) ??
-          (generateMode ? o.current?.guide?.learnerRequest || "" : ""),
+        text: localStorage.getItem("guide-draft:" + key) || "",
         ...extra,
       });
     }
@@ -188,7 +186,11 @@ export function useGuideChat(r: Reader, o: Overview, readConversation: boolean) 
     action(async () => {
       const question = draft.text.trim();
       if (!r.requireAI() || (!generateMode && (!question || active))) return;
-      const key = JSON.stringify([draftKey, draft, style, o.settings, o.selected]);
+      const requestKey = (target: string) => JSON.stringify([
+        target, draft, style, o.settings, o.selected,
+        generateMode && [o.preset.id, o.preset.updatedAt],
+      ]);
+      const key = requestKey(draftKey);
       if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() };
       const token = request.current.id;
       if (generateMode) {
@@ -202,7 +204,7 @@ export function useGuideChat(r: Reader, o: Overview, readConversation: boolean) 
           const latest = getDraft(draftKey);
           change(latest, target);
           if (!selected.current) select(target);
-          request.current = { key: JSON.stringify([target, draft, style, o.settings, o.selected]), id: token };
+          request.current = { key: requestKey(target), id: token };
           change({ text: "", scope: undefined, quote: undefined }, draftKey);
         }
         const sent = getDraft(target);

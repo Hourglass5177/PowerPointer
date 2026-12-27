@@ -12,7 +12,7 @@ import { aiErrorMessage } from "../shared/ai-errors.ts";
 import { GuideStatus, GuideTokens } from "./GuideProgress.tsx";
 import { InspectSource } from "./chat/Citation.tsx";
 import { GuideText, jumpTo, useLocation } from "./GuideText.tsx";
-import { GuideInput, Dialogue } from "./GuideDiscussion.tsx";
+import { GuideInput, GuideModelControls, Dialogue } from "./GuideDiscussion.tsx";
 import { GuideChanges, GuideSearch, SourcePanel, type GuideHit } from "./GuidePanels.tsx";
 import { OverviewSources } from "./OverviewSources.tsx";
 import type { useNotes } from "./useNotes.ts";
@@ -95,7 +95,7 @@ export function OverviewWorkspace({
     localStorage.setItem("guide-panel:" + key, p === "chat" ? "chat" : "");
   };
   const close = () => {
-    const prev = pane === "source" ? back.current : pane === "generate" && current ? "chat" : undefined;
+    const prev = pane === "source" ? back.current : undefined;
     show(prev);
     if (pane === "source")
       requestAnimationFrame(() => {
@@ -275,6 +275,8 @@ export function OverviewWorkspace({
         </div>
       </main>
     );
+  const added = current ? o.selected.filter((id) => !current.documentIds.includes(id)).length : 0;
+  const removed = current ? current.documentIds.filter((id) => !o.selected.includes(id)).length : 0;
   const generation = (
     <>
       <div className="guide-subtitle">
@@ -282,12 +284,11 @@ export function OverviewWorkspace({
       </div>
       {current && (
         <p className="guide-notice">
-          新增 {o.selected.filter((id) => !current.documentIds.includes(id)).length} 份，移出{" "}
-          {current.documentIds.filter((id) => !o.selected.includes(id)).length}{" "}
-          份。按所选范围整理新稿，完成后可对照采用。
+          {(added > 0 || removed > 0) && `新增 ${added} 份，移出 ${removed} 份。`}
+          新稿生成后，可与当前总览对照再采用。
         </p>
       )}
-      {!o.selected.length && <button onClick={() => openNav("资料")}>选择课程资料</button>}
+      {!o.selected.length && <button onClick={() => { show(); openNav("资料"); }}>选择课程资料</button>}
       {o.documents.some((d) => o.selected.includes(d.id) && d.indexStatus === "indexing") && (
         <p>正在建立资料索引，完成后即可生成。</p>
       )}
@@ -302,9 +303,14 @@ export function OverviewWorkspace({
           暂停生成
         </button>
       ) : o.task.state !== "completed" ? (
-        <button disabled={o.busy} onClick={o.resume}>
-          继续生成
-        </button>
+        <>
+          <button disabled={o.busy} onClick={o.resume}>继续生成</button>
+          {!ready && (
+            <button disabled={o.busy} onClick={() => { show(); c.setGenerating(true); focus(); }}>
+              修改要求并重新生成
+            </button>
+          )}
+        </>
       ) : (
         <button onClick={() => openVersion(o.task!)}>查看结果</button>
       )}
@@ -470,13 +476,19 @@ export function OverviewWorkspace({
             <button onClick={() => show("task")}>查看进度</button>
           )}
           <span className="guide-spacer" />
+          {ready && pane !== "generate" && pane !== "chat" && <GuideModelControls r={r} o={o} />}
           {ready && !o.building && (
             <button
+              className="guide-customize"
               disabled={o.busy}
-              onClick={() => show("generate")}
-              title={o.stale ? "资料或学习目标有变化" : "生成新稿"}
+              aria-expanded={pane === "generate"}
+              onClick={() => {
+                if (pane === "generate") close();
+                else { show("generate"); focus(); }
+              }}
+              title={o.stale ? "资料或学习目标有变化，填写生成要求并更新总览" : "填写生成要求并更新总览"}
             >
-              <Icon name="retry" size={15} />
+              <Icon name="edit" size={15} />
               更新总览{o.stale && <span aria-hidden="true" className="guide-has-change" />}
             </button>
           )}
@@ -559,7 +571,7 @@ export function OverviewWorkspace({
                     </button>
                   </>
                 )}
-                {pane === "generate" && <button onClick={close}>返回问答</button>}
+                {pane === "generate" && <button onClick={() => { show("chat"); focus(); }}>返回问答</button>}
                 <button
                   className="guide-expand"
                   aria-label={expanded ? "恢复分栏" : "展开面板"}
