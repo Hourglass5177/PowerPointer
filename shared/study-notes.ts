@@ -1,6 +1,8 @@
 import type { AISettings, LearningNote } from "./types.ts";
 
 export type StudyScope = { documentId: string; courseId?: string };
+export type StudySource = { title: string; current: boolean };
+export type StudyOrigin = StudySource & { mode: "fork" | "history" };
 export function studyKey(s: StudyScope) {
   return (s.courseId || "file") + ":" + s.documentId;
 }
@@ -25,6 +27,7 @@ export interface Proposal {
   conflict: boolean;
 }
 export interface StudyProgress {
+  origin?: StudyOrigin;
   id: string;
   state: "working" | "paused" | "failed" | "review" | "partial";
   message: string;
@@ -38,6 +41,7 @@ export interface StudyProgress {
   updating: boolean;
 }
 export interface StudyView {
+  origin?: StudyOrigin;
   parts: StudyPart[];
   progress?: StudyProgress;
   proposals: Proposal[];

@@ -5,6 +5,8 @@ import {
   pageRanges,
   type StudyPart,
   type StudyProgress,
+  type StudySource,
+  type StudyOrigin,
   type StudyView,
 } from "../shared/study-notes.ts";
 import type { AISettings, Rect } from "../shared/types.ts";
@@ -21,6 +23,15 @@ function clock(ms: number) {
   const t = Math.floor(ms / 1000);
   return (t >= 60 ? Math.floor(t / 60) + " 分 " : "") + (t % 60) + " 秒";
 }
+function Origin({ origin }: { origin?: StudyOrigin }) {
+  if (!origin) return null;
+  return (
+    <small className="study-origin" title={origin.title}>
+      {origin.mode === "fork" ? "接续对话" : "参考近期问答"} · {origin.title}
+    </small>
+  );
+}
+
 function Progress({ p }: { p: StudyProgress }) {
   const [now, tick] = useState(Date.now);
   useEffect(() => {
@@ -34,6 +45,7 @@ function Progress({ p }: { p: StudyProgress }) {
         <b role="status">{p.message}</b>
         <small>{clock(p.elapsed + Math.max(0, p.started ? now - p.started : 0))}</small>
       </div>
+      <Origin origin={p.origin} />
       <progress max={p.total} value={p.completed} aria-label="已整理页数" />
       <div className="study-row">
         <small>
@@ -41,7 +53,7 @@ function Progress({ p }: { p: StudyProgress }) {
         </small>
         {p.tokens !== undefined && <small>{p.tokens.toLocaleString()} Token</small>}
       </div>
-      {!!p.missing.length && <p>第 {pageRanges(p.missing)} 页待核对，可换用支持图片的模型补读。</p>}
+      {!!p.missing.length && <p>第 {pageRanges(p.missing)} 页待核对，继续整理时只补读缺页。</p>}
     </div>
   );
 }
@@ -91,6 +103,8 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
   const [targets, setTargets] = useState<string[]>([]);
   const [supplement, setSupplement] = useState(false);
   const [requirements, request] = useState<string>();
+  const [source, setSource] = useState<StudySource | null>();
+  const [reuse, setReuse] = useState(true);
   const [configured, setSettings] = useState<AISettings>();
   const [choices, choose] = useState<Record<string, { choice: Choice; version: string }>>({});
   const [confirmDrop, askDrop] = useState(false);
@@ -116,6 +130,24 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
       : defaultEffort(model),
   };
   const name = r.doc?.name || "当前课件";
+  const showSource = active && !activeClips && !!view && (first || panel === "generate");
+  const recent = r.turns.at(-1);
+  useEffect(() => {
+    if (!showSource) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams({ documentId: scope.documentId });
+    if (scope.courseId) query.set("courseId", scope.courseId);
+    if (r.conversationId) query.set("conversationId", r.conversationId);
+    setSource(undefined);
+    api<StudySource | null>("/study/context?" + query, { signal: controller.signal })
+      .then((next) => {
+        if (!controller.signal.aborted) setSource(next);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setSource(undefined);
+      });
+    return () => controller.abort();
+  }, [showSource, scope, r.conversationId, recent?.id, recent?.state]);
   const load = useCallback(async () => {
     const query = new URLSearchParams({
       documentId: scope.documentId,
@@ -288,6 +320,8 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
     if (!model || busy) return;
     try {
       await send("start", {
+        conversationId: r.conversationId || undefined,
+        independent: !reuse,
         sections: targets,
         supplement,
         request: requirements || "",
@@ -367,6 +401,16 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
           }
         />
       </label>
+      {source !== null && (
+        <label
+          className="study-reuse"
+          title={source ? source.title + " · 仅在笔记中整理，原对话保持不变" : undefined}
+        >
+          <input type="checkbox" checked={reuse} onChange={(e) => setReuse(e.target.checked)} />
+          <span>{source ? (source.current ? "沿用当前对话" : "沿用最近对话") : "沿用本课件的对话"}</span>
+          {source && <small>{source.title}</small>}
+        </label>
+      )}
       {picker}
       <button className="primary study-start" disabled={!model || busy} onClick={start}>
         <Icon name="edit" size={16} />
@@ -618,6 +662,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
                         </button>
                       )}
                     </div>
+                    {!p && <Origin origin={view.origin} />}
                     {!!view.missing.length && !p && (
                       <div className="study-warning">
                         第 {pageRanges(view.missing)} 页待核对{" "}

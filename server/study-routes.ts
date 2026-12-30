@@ -2,6 +2,7 @@ import type { Express } from "express";
 import { z } from "zod";
 import { studyKey } from "../shared/study-notes.ts";
 import { requireScope } from "./study-books.ts";
+import { studySource } from "./study-context.ts";
 import type { StudyTasks } from "./study-tasks.ts";
 
 const uuid = z.string().uuid();
@@ -13,6 +14,12 @@ const settings = z.object({
 });
 
 export function studyRoutes(app: Express, tasks: StudyTasks, notify: (id: string) => void) {
+  app.get("/api/study/context", (req, res) => {
+    const s = scope.parse(req.query);
+    requireScope(tasks.books.store, s);
+    const source = studySource(tasks.books.store, s, uuid.optional().parse(req.query.conversationId));
+    res.json(source ? { title: source.title, current: source.current } : null);
+  });
   app.get("/api/study", (req, res) => {
     const s = scope.parse(req.query);
     requireScope(tasks.books.store, s);
@@ -26,6 +33,8 @@ export function studyRoutes(app: Express, tasks: StudyTasks, notify: (id: string
         request: z.string().trim().max(2400),
         sections: z.array(uuid).default([]),
         supplement: z.boolean().optional(),
+        conversationId: uuid.optional(),
+        independent: z.boolean().optional(),
       })
       .parse(req.body);
     tasks.start(s, options);

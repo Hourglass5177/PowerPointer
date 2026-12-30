@@ -39,6 +39,9 @@ export type AIOptions = {
   workspace?: { url: string; token: string; names: string[] };
   executable?: string;
   ephemeral?: boolean;
+  forkFrom?: { threadId: string; turnId: string };
+  // The notes job checkpoints batches itself. Tool results are used only in memory.
+  studyBatch?: boolean;
   reader?: ReaderToolContext;
   agentTools?: boolean;
   webSearch?: boolean;
@@ -539,8 +542,22 @@ export class Codex extends EventEmitter {
       approvalPolicy: "never",
       permissions: "lecture",
       baseInstructions: options.instructions || instructions,
-      developerInstructions: `仅使用明确授权的工具。${options.workspace ? "lecture_workspace 是应用控制的工具通道；可按用户任务读取资料、创建可撤销的研究成果及修订笔记，不允许外部写入。" : "只允许读取，不修改任何文件。"}课件工具：${options.agentTools ? "开启，限选定范围" : "关闭"}。内置网络搜索：${options.webSearch ? "开启" : "关闭"}。`,
+      developerInstructions: options.studyBatch
+        ? "仅整理当前课件，历史讨论只作参考。禁止联网和写入文件。" +
+          (options.agentTools ? "鼓励按需用 read_pages 查证本批原页。" : "仅使用随附资料。")
+        : `仅使用明确授权的工具。${options.workspace ? "lecture_workspace 是应用控制的工具通道；可按用户任务读取资料、创建可撤销的研究成果及修订笔记，不允许外部写入。" : "只允许读取，不修改任何文件。"}课件工具：${options.agentTools ? "开启，限选定范围" : "关闭"}。内置网络搜索：${options.webSearch ? "开启" : "关闭"}。`,
     };
+    if (options.forkFrom) {
+      const from = options.forkFrom;
+      if (threadId || !options.ephemeral || !from.threadId || !from.turnId) throw Error("缺少临时分支位置");
+      const result = await this.rpc("thread/fork", {
+        ...params, threadId: from.threadId, lastTurnId: from.turnId, ephemeral: true, excludeTurns: true,
+      });
+      if (!result?.thread?.id || result.thread.id === from.threadId || result.thread.ephemeral === false)
+        throw Error("临时分支未创建");
+      this.loaded.set(result.thread.id, signature);
+      return result.thread.id as string;
+    }
     const result = threadId
       ? await this.rpc("thread/resume", { ...params, threadId })
       : await this.rpc("thread/start", {

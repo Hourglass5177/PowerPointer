@@ -29,6 +29,17 @@ const doc = {
 };
 const scope = { documentId: doc.id };
 store.put("document", doc);
+const conversationId = randomUUID();
+store.put("conversation", { id: conversationId, documentId: doc.id, title: "电路交换为什么要预留带宽" });
+store.put("turn", {
+  id: randomUUID(),
+  conversationId,
+  state: "completed",
+  createdAt: new Date().toISOString(),
+  question: "为什么要预留带宽？",
+  answer: "连接期间独占带宽。",
+  snapshot: { documentId: doc.id, page: 1, sources: [], images: [] },
+});
 for (let page = 1; page <= 3; page++) store.page(doc.id, page, "网络协议与交换方式 " + page);
 const note = new NotesService(store, () => {}).create({
   ...scope,
@@ -42,6 +53,7 @@ const tasks = new StudyTasks(
   notify,
   async (input) => {
     requests.push(input.prompt);
+    assert.equal(!!input.study, requests.length === 1);
     input.activity("撰写笔记");
     input.usage(136);
     return {
@@ -132,6 +144,9 @@ try {
       await page.screenshot({ path: path.join(process.env.STUDY_SCREENSHOTS, name + ".png") });
   };
   await page.locator(".side-tabs").getByText("笔记").click();
+  const reuse = page.getByRole("checkbox", { name: /沿用最近对话.*预留带宽/ });
+  await reuse.waitFor();
+  assert.equal(await reuse.isChecked(), true);
   await page.getByLabel("笔记整理要求").fill("保留关键步骤");
   await shot("empty");
   await click("生成笔记");
@@ -156,6 +171,7 @@ try {
   await click("保存");
   await page.locator(".study-clip").waitFor();
   await click("更新本节");
+  await reuse.uncheck();
   await click("生成修改建议");
   await page.locator(".study-review select").selectOption("merge");
   await click("采纳 1 节");

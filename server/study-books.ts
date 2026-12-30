@@ -6,6 +6,7 @@ import {
   mergeStudy,
   studyKey,
   type StudyContent,
+  type StudyOrigin,
   type StudyScope,
   type StudyPart,
   type StudyClip,
@@ -13,6 +14,7 @@ import {
 import type { Store } from "./store.ts";
 
 export interface StudyBook extends StudyScope {
+  origin?: StudyOrigin;
   id: string;
   sections: Record<string, string>;
   settings: AISettings;

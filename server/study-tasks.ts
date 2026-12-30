@@ -21,9 +21,19 @@ import {
 } from "./study-content.ts";
 import { changed, requireScope, StudyBooks, type StudyBook } from "./study-books.ts";
 import { retryAI } from "./ai-retry.ts";
+import { studyContext, studySource, type StudyAnchor } from "./study-context.ts";
+import { StudySession } from "./study-session.ts";
 
-export type StudyOptions = { settings: AISettings; request: string; sections: string[]; supplement?: boolean };
+export type StudyOptions = {
+  settings: AISettings;
+  request: string;
+  sections: string[];
+  supplement?: boolean;
+  conversationId?: string;
+  independent?: boolean;
+};
 interface Job extends StudyOptions {
+  anchor?: StudyAnchor;
   id: string;
   scope: StudyScope;
   progress: StudyProgress;
@@ -31,7 +41,14 @@ interface Job extends StudyOptions {
   pages: number[];
   pending?: boolean;
 }
+export type StudyInput = {
+  session: StudySession;
+  batch: StudyBatch;
+  texts: Map<number, string>;
+  prompt: (materials: string) => string;
+};
 type Runner = (input: {
+  study?: StudyInput;
   prompt: string;
   documentId: string;
   images: number[];
@@ -40,7 +57,7 @@ type Runner = (input: {
   requestId: string;
   activity: (label: string) => void;
   usage: (total: number) => void;
-}) => Promise<{ text: string }>;
+}) => Promise<{ text: string; unread?: number[] }>;
 export type PickChange = { id: string; version: string; choice: "merge" | "replace" };
 const unique = (pages: number[]) => [...new Set(pages)].sort((a, b) => a - b);
 const issue = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -102,6 +119,7 @@ export class StudyTasks {
       parts: book ? this.books.parts(book) : [],
       missing: book?.missing || [],
       request: job?.request ?? book?.request,
+      origin: book?.origin,
       settings: job?.settings || book?.settings,
       tokens: book?.tokens,
       elapsed: book?.elapsed,
@@ -143,7 +161,9 @@ export class StudyTasks {
       missing: [],
       updating: !!book,
     };
-    this.launch({ id: key, scope, ...input, sections, pages, progress, batches: [] });
+    const { conversationId, independent, ...options } = input;
+    const anchor = independent ? undefined : studySource(this.store, scope, conversationId);
+    this.launch({ id: key, scope, ...options, anchor, sections, pages, progress, batches: [] });
   }
   private launch(j: Job) {
     const controller = new AbortController();
@@ -204,12 +224,14 @@ export class StudyTasks {
     signal.throwIfAborted();
     const details = new Map<number, IndexedPage>(studyIndex(index.pages, texts).map((p) => [p.page, p]));
     if (j.pages.some((p) => !details.has(p))) throw Error("课件索引不完整，请重新提取课件文字");
+    const context = j.anchor && studyContext(this.store, j.scope, j.anchor, settings, texts);
     const plan = (pages: number[], section?: string) =>
       studyBatches(
         pages.map((p) => details.get(p)!),
         texts,
         settings,
         section,
+        !j.supplement && context?.fork ? context.imagePages : undefined,
       );
     const parts = j.sections.length ? this.books.parts(this.books.find(j.id)!) : [];
     if (!j.batches.length) {
@@ -218,6 +240,32 @@ export class StudyTasks {
         : plan(j.pages);
       this.publish(j);
     }
+    const session =
+      context &&
+      new StudySession(context, (mode) => {
+        j.progress.origin = { title: j.anchor!.title, current: j.anchor!.current, mode };
+        show(mode === "fork" ? "已接续课件对话" : "已载入近期问答");
+      });
+    if (!context) j.progress.origin = undefined;
+    try {
+      await this.generateBatches(j, signal, texts, details, parts, show, session);
+    } finally {
+      await session?.close();
+    }
+  }
+  private async generateBatches(
+    j: Job,
+    signal: AbortSignal,
+    texts: Map<number, string>,
+    details: Map<number, IndexedPage>,
+    parts: StudyView["parts"],
+    show: (message: string) => void,
+    session?: StudySession,
+  ) {
+    const {
+      settings,
+      scope: { documentId },
+    } = j;
     for (let k = 0; k < j.batches.length; k++) {
       signal.throwIfAborted();
       const batch = j.batches[k];
@@ -245,7 +293,7 @@ export class StudyTasks {
         batch.result = [];
         batch.missing = pages.filter((p) => details.get(p)?.visual);
       } else {
-        const prompt = studyPrompt(batch, texts, j.request, title, tail);
+        const prompt = (materials?: string) => studyPrompt(batch, texts, j.request, title, tail, materials);
         const activity = (stage: string) => show(stage + " · " + group);
         activity("等待模型");
         try {
@@ -253,7 +301,13 @@ export class StudyTasks {
             async () => {
               signal.throwIfAborted();
               return this.generate({
-                prompt,
+                prompt: prompt(),
+                study: session && {
+                  session,
+                  batch: j.supplement ? { ...batch, supply: true } : batch,
+                  texts,
+                  prompt,
+                },
                 documentId,
                 images,
                 signal,
@@ -286,8 +340,9 @@ export class StudyTasks {
           j.pending = false;
           activity("校对页码");
           const parsed = parseStudy(answer.text, slices);
-          batch.result = parsed.result;
-          batch.missing = parsed.missing;
+          // A heading alone cannot prove that a requested scan was actually read.
+          batch.result = parsed.result.filter((part) => !part.pages.every((page) => answer.unread?.includes(page)));
+          batch.missing = unique([...parsed.missing, ...(answer.unread || [])]);
           if (batch.section && !batch.result.length) batch.missing = pages;
           for (const s of slices)
             if (s.alias) {
@@ -304,6 +359,12 @@ export class StudyTasks {
               issue(error),
             )
           ) {
+            if (await session?.reduce()) {
+              j.pending = false;
+              k--;
+              this.publish(j);
+              continue;
+            }
             const smaller = splitStudyBatch(batch);
             if (smaller) {
               j.pending = false;
@@ -364,6 +425,7 @@ export class StudyTasks {
         book.missing = j.progress.missing;
       }
       book.settings = j.settings;
+      book.origin = j.progress.origin;
       book.tokens = j.progress.tokens;
       book.elapsed = elapsed(j.progress);
       this.store.put("studyBook", book);
@@ -405,7 +467,10 @@ export class StudyTasks {
             ?.map((p) => ({ ...p, pages: p.pages.filter((n) => !b.missing!.includes(n)) }))
             .filter((p) => p.pages.length),
         };
-        return [...(kept.length ? [done] : []), ...retry.map((s) => ({ section: b.section, slices: [s] }))];
+        return [
+          ...(kept.length ? [done] : []),
+          ...retry.map((s) => ({ section: b.section, slices: [s], supply: true })),
+        ];
       });
       j.pending = false;
       this.count(j);

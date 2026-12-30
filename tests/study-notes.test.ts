@@ -10,6 +10,10 @@ import { StudyTasks } from "../server/study-tasks.ts";
 import { parseStudy, studyBatches, splitStudyBatch } from "../server/study-content.ts";
 import { NotesService } from "../server/notes.ts";
 import { Store } from "../server/store.ts";
+import { studyContext, studySource } from "../server/study-context.ts";
+import { StudyPages, StudySession } from "../server/study-session.ts";
+import type { AIWorker, ToolBroker } from "../server/ai-runtime.ts";
+import { Codex } from "../server/codex.ts";
 
 const scope = { documentId: "a".repeat(64) };
 const options = { sections: [] as string[], request: "讲清前提", settings: { model: "demo" } };
@@ -76,6 +80,202 @@ function fixture(t: TestContext, count = 3, pictures: number[] = []) {
     },
   };
 }
+
+function chat(
+  store: Store,
+  id: string,
+  index: number,
+  overrides: Record<string, unknown> = {},
+  deck = scope.documentId,
+) {
+  const createdAt = new Date(1000 * index).toISOString();
+  store.put("conversation", { id, documentId: deck, title: id, createdAt, ...overrides });
+  store.put("turn", {
+    id: "a" + index,
+    createdAt,
+    conversationId: id,
+    state: "completed",
+    question: "问题" + index,
+    answer: "回答" + index,
+    snapshot: {
+      documentId: deck,
+      page: 1,
+      sources: [{ documentId: deck, page: 1, text: "读取材料1" }],
+      images: [],
+    },
+    runtimeThreadId: "thread" + index,
+    threadTurnId: "step" + index,
+    connectionId: "codex",
+  });
+}
+
+test("notes prefer the selected chat, otherwise use the last completed question on this exact deck and course", (t) => {
+  const { store } = fixture(t);
+  chat(store, "early", 1, { pinned: true });
+  chat(store, "recent", 2);
+  chat(store, "archived", 3, { archived: true });
+  chat(store, "guide", 4, { kind: "guide" });
+  chat(store, "course", 5, { courseId: "math" });
+  chat(store, "other-deck", 6, {}, "b".repeat(64));
+  chat(store, "working", 7);
+  store.put("turn", { ...store.turn("a7")!, state: "running" });
+  const selected = studySource(store, scope, "early")!;
+  assert.deepEqual(selected, { title: "early", current: true, turnId: "a1", conversationId: "early" });
+  for (const id of [undefined, "working", "guide", "course", "other-deck"])
+    assert.equal(studySource(store, scope, id)?.conversationId, "recent");
+  assert.equal(studySource(store, { ...scope, courseId: "math" })?.conversationId, "course");
+  assert.equal(studySource(store, { ...scope, courseId: "different" }), undefined);
+  // The same chat continued on another file. New activity must not move the checkpoint.
+  const other = store.turn("a6")!;
+  store.put("turn", { ...other, conversationId: "early" });
+  assert.equal(studySource(store, scope, "early")?.turnId, "a1");
+  chat(store, "early", 8);
+  const texts = new Map([[1, "读取材料1"]]);
+  const context = studyContext(store, scope, selected, { connectionId: "codex" }, texts)!;
+  assert.deepEqual(context.fork, { threadId: "thread1", turnId: "step1" });
+  assert.deepEqual([...context.textPages], [1]);
+  assert.equal(context.history.at(-1)?.text, "回答1");
+  const portable = studyContext(store, scope, selected, { connectionId: "alternative" }, texts)!;
+  assert.equal(portable.fork, undefined);
+  assert.equal(portable.textPages.size, 0);
+  assert.equal(portable.history.length, 2);
+  store.remove("turn", "a1");
+  assert.equal(studyContext(store, scope, selected, {}, texts), undefined);
+});
+
+test("one ephemeral child serves consecutive batches without touching the parent or replaying portable history", async (t) => {
+  const { store } = fixture(t);
+  chat(store, "selected", 1);
+  const context = studyContext(store, scope, studySource(store, scope)!, { connectionId: "codex" }, new Map())!;
+  const modes: string[] = [];
+  const session = new StudySession(context, (mode) => modes.push(mode));
+  let forks = 0,
+    closed = 0;
+  const worker = Object.assign(Object.create(Codex.prototype), {
+    status: async () => ({ authenticated: true }),
+    loaded: new Map(),
+    rpc: async (method: string, params: Record<string, unknown>) => {
+      assert.equal(method, "thread/fork");
+      assert.equal(params.threadId, "thread1");
+      assert.equal(params.lastTurnId, "step1");
+      assert.equal(params.ephemeral, true);
+      forks++;
+      return { thread: { id: "child", ephemeral: true } };
+    },
+    shutdown: async () => {
+      closed++;
+    },
+  }) as AIWorker;
+  const signal = new AbortController().signal;
+  let tools: ToolBroker | undefined;
+  for (let i = 0; i < 2; i++) {
+    const result = await session.open(
+      (b) => {
+        tools = b;
+        return worker;
+      },
+      "m",
+      true,
+      true,
+      signal,
+    );
+    assert.equal(result.threadId, "child");
+    assert.ok(!("portableHistory" in result));
+    assert.deepEqual(
+      tools?.specs.map((t) => t.name),
+      ["read_pages"],
+    );
+  }
+  assert.deepEqual(modes, ["fork"]);
+  assert.equal(forks, 1);
+  await session.close();
+  assert.equal(closed, 1);
+});
+
+test("unavailable branch falls back once before inference and includes only bounded recent Q&A", async (t) => {
+  const { store } = fixture(t);
+  for (let i = 1; i <= 12; i++) chat(store, "selected", i);
+  const context = studyContext(store, scope, studySource(store, scope)!, { connectionId: "codex" }, new Map())!;
+  const session = new StudySession(context, (mode) => assert.equal(mode, "history"));
+  let forks = 0;
+  const worker: AIWorker = {
+    async thread(_model, id, opts) {
+      assert.equal(id, undefined);
+      if (opts?.forkFrom) {
+        forks++;
+        throw Error("no rollout found");
+      }
+      return "temporary";
+    },
+    run: async () => {
+      throw Error("unexpected model call");
+    },
+    shutdown: async () => {},
+  };
+  for (let i = 0; i < 2; i++) {
+    const result = await session.open(() => worker, "m", true, true, new AbortController().signal);
+    assert.ok("portableHistory" in result);
+    assert.equal(result.portableHistory.at(-1)?.text, "回答12");
+    assert.ok(result.portableHistory.length <= 16);
+  }
+  assert.equal(forks, 1);
+});
+
+test("page tool sends only missing evidence and enforces the current batch, including on resume", async (t) => {
+  const { pages, store, tasks, reply } = fixture(t, 3, [1, 2]);
+  chat(store, "selected", 1);
+  const texts = new Map([
+    [1, "读".repeat(600)],
+    [2, "图".repeat(600)],
+    [3, "短页"],
+  ]);
+  const [batch] = studyBatches(pages, texts, {});
+  const rendered: number[] = [];
+  const reader = new StudyPages(
+    batch,
+    texts,
+    { textPages: new Set([1]), imagePages: new Set([1]), history: [] },
+    true,
+    async (p) => {
+      rendered.push(p);
+      return "image" + p;
+    },
+    () => {},
+  );
+  assert.deepEqual(reader.unread(), [2]);
+  assert.ok(reader.materials.includes("短页") && !reader.materials.includes("读".repeat(100)));
+  const signal = new AbortController().signal;
+  await assert.rejects(reader.read({ pages: [1, 4] }, signal));
+  await assert.rejects(reader.read({ pages: [1], images: [2] }, signal));
+  await assert.rejects(reader.read({ pages: [1], documentId: "other" }, signal));
+  assert.equal(rendered.length, 0);
+  assert.match((await reader.read({ pages: [2], images: [] }, signal)).text, /图{600}/);
+  assert.deepEqual(reader.unread(), [2]);
+  await reader.read({ pages: [2] }, signal);
+  await reader.read({ pages: [2], images: [2] }, signal);
+  assert.deepEqual(rendered, [2]);
+  assert.deepEqual(reader.unread(), []);
+
+  reply(async (input) => {
+    assert.ok(input.study);
+    return { text: "## 主题 [1-3]\n要点", unread: [2] };
+  });
+  tasks.start(scope, options);
+  await turn();
+  const p = tasks.view(scope).progress!;
+  assert.equal(p.state, "partial");
+  assert.deepEqual(p.missing, [2]);
+  chat(store, "newer", 2);
+  reply(async (input) => {
+    assert.equal(input.study?.batch.supply, true);
+    assert.deepEqual(input.images, [2]);
+    assert.equal(store.all<{ anchor: { turnId: string } }>("studyJob")[0].anchor.turnId, "a1");
+    return { text: "## 主题 [2]\n补读" };
+  });
+  tasks.action(scope, p.id, "continue");
+  await turn();
+  assert.equal(tasks.view(scope).progress, undefined);
+});
 
 test("one book per file, section-only update, local edits, clips, concurrent write protection and history", async (t) => {
   const { tasks, store, reply, inputs } = fixture(t);

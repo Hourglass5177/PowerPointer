@@ -31,7 +31,7 @@ export class AIRuntime {
     const owner = options.requestId || randomUUID(), archive = new ContextArchive(this.config.store, owner);
     const budget = new ExecutionBudget(policy.execution);
     if (connection.protocol === "codex" && !broker && options.agentTools && options.reader) reader = new ReadTools(this.config.store.dir, options.reader);
-    const codexBroker: ToolBroker = { specs: [...(broker?.specs || (reader ? toolSpecs : [])), ...archive.specs], call: async (name, args, id, signal) => {
+    const codexBroker: ToolBroker = { specs: [...(broker?.specs || (reader ? toolSpecs : [])), ...(options.studyBatch ? [] : archive.specs)], call: async (name, args, id, signal) => {
       budget.tool();
       if (name === "read_saved_context") return archive.call(name, args, id, signal);
       if (broker) return broker.call(name, args, id, signal);
@@ -63,19 +63,37 @@ class BrokerCodex implements AIWorker {
   private proxy?: Awaited<ReturnType<typeof serveToolBroker>>;
   private controller = new AbortController();
   constructor(private store: Store, private options: AIOptions, private broker: ToolBroker, private archive: ContextArchive, private dispose?: () => void) {
-    this.broker = new DeferredTools(store, options.requestId || randomUUID(), broker, () => this.controller.signal, error => this.controller.abort(error));
+    if (options.studyBatch) {
+      this.broker = { ...broker, call: async (...args) => {
+        try { return await broker.call(...args); }
+        catch (error) {
+          if (error instanceof AILimitReached) this.controller.abort(error);
+          throw error;
+        }
+      } };
+    } else {
+      this.broker = new DeferredTools(store, options.requestId || randomUUID(), broker, () => this.controller.signal, error => this.controller.abort(error));
+    }
   }
   async thread(model: string, threadId?: string, options: AIOptions = {}) {
     this.model = model;
-    this.proxy ||= await serveToolBroker(this.broker, this.controller.signal);
-    this.options = { ...this.options, ...options, agentTools: true, workspace: this.proxy };
+    if (this.broker.specs.length) this.proxy ||= await serveToolBroker(this.broker, this.controller.signal);
+    const { forkFrom, ...settings } = options;
+    this.options = { ...this.options, ...settings, agentTools: !!this.proxy, workspace: this.proxy };
     this.worker ||= new Codex(this.store.dir, this.options);
-    return this.worker.thread(model, threadId, this.options);
+    return this.worker.thread(model, threadId, { ...this.options, forkFrom });
   }
   async run(threadId: string, text: string, images: string[], onEvent: RuntimeEvent, signal?: AbortSignal, options: AIOptions & { model?: string } = {}) {
     if (!this.worker) throw Error("模型线程尚未启动");
     const abort = () => this.controller.abort(signal?.reason); signal?.addEventListener("abort", abort, { once: true });
-    try { if (signal?.aborted) this.controller.abort(); return await runCodexWithContext(this.worker, this.store, this.archive, threadId, text, images, onEvent, AbortSignal.any([this.controller.signal, ...(signal ? [signal] : [])]), { ...this.options, ...options, model: options.model || this.model, workspace: this.proxy, agentTools: true }); }
+    try {
+      if (signal?.aborted) this.controller.abort();
+      const combined = AbortSignal.any([this.controller.signal, ...(signal ? [signal] : [])]);
+      const settings = { ...this.options, ...options, model: options.model || this.model, workspace: this.proxy, agentTools: !!this.proxy };
+      // The notes planner owns batch splitting. Never recursively summarize a failed fork.
+      if (settings.studyBatch) return await this.worker.run(threadId, text, images, onEvent, combined, settings);
+      return await runCodexWithContext(this.worker, this.store, this.archive, threadId, text, images, onEvent, combined, settings);
+    }
     finally { signal?.removeEventListener("abort", abort); }
   }
   async shutdown() { this.controller.abort(); await this.worker?.shutdown(); await this.proxy?.close(); this.dispose?.(); }
@@ -93,14 +111,16 @@ class NativeWorker implements AIWorker {
     const specs = allowed ? [...(reader ? toolSpecs : []), ...(this.broker?.specs || []), ...archive.specs] : [];
     type Resume = { id: string; model: string; connection: string; messages: ResearchMessage[]; answer: string; pending: NonNullable<ResearchMessage["toolCalls"]>; toolImages: string[] };
     const checkpointId = options.requestId || _threadId;
-    const saved = this.config.store.get<Resume>("nativeContinuation", checkpointId);
+    const saved = options.studyBatch ? undefined : this.config.store.get<Resume>("nativeContinuation", checkpointId);
     const state: Resume = saved && saved.model === this.settings.model && saved.connection === this.connection.id ? saved : { id: checkpointId, model: this.settings.model!, connection: this.connection.id, messages: [], answer: "", pending: [], toolImages: [] };
     const messages = state.messages;
     if (!messages.length) {
       for (const history of options.portableHistory || []) messages.push({ role: history.role, text: history.text, images: this.settings.textOnly ? [] : await Promise.all((history.images || []).map(async file => `data:image/png;base64,${(await readFile(file)).toString("base64")}`)) });
       messages.push({ role: "user", text, images: this.settings.textOnly ? [] : await Promise.all(images.map(async f => `data:image/png;base64,${(await readFile(f)).toString("base64")}`)) });
     }
-    const persist = () => this.config.store.put("nativeContinuation", state);
+    const persist = () => {
+      if (!options.studyBatch) this.config.store.put("nativeContinuation", state);
+    };
     const total = { input: 0, output: 0, total: 0 };
     let answer = state.answer;
     persist();

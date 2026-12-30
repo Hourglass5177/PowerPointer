@@ -105,6 +105,11 @@ export class Store {
     }
     // Streaming re-reads a conversation many times a second; it must not parse every turn.
     this.db.exec("CREATE INDEX IF NOT EXISTS turn_conversation ON records(json_extract(body,'$.conversationId')) WHERE kind='turn'");
+    // Finding a deck's most recent discussion should not deserialize its chat attachments.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS completed_deck_turn ON records(
+      json_extract(body,'$.snapshot.documentId'),json_extract(body,'$.conversationId'),
+      json_extract(body,'$.createdAt') DESC,json_extract(body,'$.snapshot.courseId'),id
+    ) WHERE kind='turn' AND json_extract(body,'$.state')='completed' AND length(trim(json_extract(body,'$.answer')))>0`);
   }
   removeStudyContext(owner:string) {
     this.remove("nativeContinuation",owner);

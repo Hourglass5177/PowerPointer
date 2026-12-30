@@ -10,6 +10,7 @@ export interface Slice {
   alias?: number;
 }
 export interface StudyBatch {
+  supply?: boolean;
   slices: Slice[];
   section?: string;
   result?: StudyContent[];
@@ -49,6 +50,7 @@ export function studyBatches(
   texts: Map<number, string>,
   settings: AISettings,
   section?: string,
+  inheritedImages?: ReadonlySet<number>,
 ) {
   const cap = settings.capacity;
   const limit = Math.max(
@@ -75,19 +77,20 @@ export function studyBatches(
   for (const p of pages) {
     const text = texts.get(p.page) || "";
     const image = !settings.textOnly && p.visual;
+    const newImage = image && !inheritedImages?.has(p.page);
     if (size > limit * 0.65 && boundary.test(text.trimStart())) flush();
     const alias = !p.visual && text && slices.length < 48 ? seen.get(text) : undefined;
     if (alias) {
       slices.push({ page: p.page, start: 0, end: text.length, alias });
       continue;
     }
-    const span = Math.max(500, limit - (image ? 1500 : 0) - 80);
+    const span = Math.max(500, limit - (newImage ? 1500 : 0) - 80);
     for (let start = 0; start < Math.max(1, text.length); start += span) {
       const end = Math.min(text.length, start + span),
-        attach = image && start === 0;
+        attach = newImage && start === 0;
       const weight = end - start + 70 + (attach ? 1500 : 0);
       if ((size + weight > limit || (attach && pictures >= 6) || slices.length >= 48) && slices.length) flush();
-      slices.push({ page: p.page, start, end, image: attach });
+      slices.push({ page: p.page, start, end, image: image && start === 0 });
       size += weight;
       if (attach) pictures++;
     }
@@ -123,8 +126,9 @@ export function studyPrompt(
   request: string,
   title?: string,
   context?: string,
+  materials?: string,
 ) {
-  const packets = batch.slices
+  const packets = !materials && batch.slices
     .filter((s) => !s.alias)
     .map((s) => ({
       页: s.page,
@@ -140,8 +144,7 @@ export function studyPrompt(
     title ? "本次仅修订小节「" + title + "」，输出一个小节，标题保持一致。" : "按内容分节，标题简洁。",
     request ? "用户对详略和重点的补充要求（遵循上述事实范围与输出格式）：" + request : "",
     context ? "上批末尾供衔接，已记过的内容省略，续写同一主题沿用标题：" + context : "",
-    "课件资料（图片按标记顺序）",
-    JSON.stringify(packets),
+    materials || "课件资料（图片按标记顺序）\n" + JSON.stringify(packets),
   ]
     .filter(Boolean)
     .join("\n");
