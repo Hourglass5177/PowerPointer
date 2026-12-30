@@ -8,7 +8,7 @@ import type { Document } from "../shared/types.ts";
 import { clipToken, mergeStudy, studyKey } from "../shared/study-notes.ts";
 import { StudyTasks } from "../server/study-tasks.ts";
 import { examIndex, examMatches } from "../server/study-exams.ts";
-import { parseStudy, studyBatches, splitStudyBatch } from "../server/study-content.ts";
+import { parseStudy, studyBatches, splitStudyBatch, studyPrompt } from "../server/study-content.ts";
 import { NotesService } from "../server/notes.ts";
 import { Store } from "../server/store.ts";
 import { studyContext, studySource } from "../server/study-context.ts";
@@ -553,6 +553,24 @@ test("acceptance is atomic and pending sections survive restart, archiving, reop
   assert.equal(inputs.length, 3);
   next.close();
 });
+test("notes scale detail by importance and omit unsupported frequency for new and revised sections", () => {
+  const batch = { slices: [{ page: 1, start: 0, end: 4 }] };
+  const texts = new Map([[1, "滑动窗口"]]);
+  const fresh = studyPrompt(batch, texts, "");
+  const request = "题型是计算题，保留关键步骤，标明考频";
+  const revised = studyPrompt(batch, texts, request, "§2.5 窗口", undefined, "本批课件目录");
+  for (const prompt of [fresh, revised]) {
+    assert.match(prompt, /五星.*关键推导.*四星.*三星/);
+    assert.match(prompt, /一、二星.*一句.*短表/);
+    assert.match(prompt, /明确不考.*精简.*后续必需/);
+    assert.match(prompt, /只按课件重点.*省去考频/);
+    assert.match(prompt, /只有题型或统计不足时只标星级/);
+    assert.doesNotMatch(prompt, /考频待核对|课程总览试题索引/);
+  }
+  assert.ok(revised.includes(request));
+  assert.match(revised, /仅修订小节「§2.5 窗口」/);
+});
+
 test("published exam questions are scoped to selected papers, counted once per paper and matched to the batch", async (t) => {
   const { tasks, store, inputs } = fixture(t);
   const deck = { ...scope, courseId: "course" };
@@ -580,8 +598,8 @@ test("published exam questions are scoped to selected papers, counted once per p
     frameworkSources: ids.slice(1).map((id) => ({ id: "src" + id, documentId: id, page: 2 })),
     questions: [
       q("p1", "1", "回退N步协议（GBN）"),
-      q("p1", "2", "GBN"),
-      { ...q("p2", "3", "GBN"), task: "根据累计确认推导窗口下界" },
+      { ...q("p1", "2", "GBN"), points: null, scoreGroup: { questionId: "大题", points: 12 } },
+      { ...q("p2", "3", "GBN"), type: "推理题", points: 4, task: "根据累计确认推导窗口下界" },
       q("p3", "1", "其他主题"),
       q("p4", "4", "GBN", "exercise"),
       q("p5", "1", "GBN"),
@@ -596,11 +614,14 @@ test("published exam questions are scoped to selected papers, counted once per p
   assert.equal(matches[0].sources.length, 3);
   assert.equal(examMatches(index, "XGBN").length, 0);
   store.page(scope.documentId, 1, "GBN 协议");
-  tasks.start(deck, { ...options, independent: true });
+  tasks.start(deck, { ...options, request: "", independent: true });
   await turn();
   assert.match(inputs[0], /2\/3/);
-  assert.match(inputs[0], /根据累计确认推导窗口下界/);
-  assert.doesNotMatch(inputs[0], /其他主题|试卷p4|试卷p5/);
+  assert.match(inputs[0], /推理题 · 4 分 · 根据累计确认推导窗口下界/);
+  assert.match(inputs[0], /常考、高分.*低频次要项略记/);
+  assert.match(inputs[0], /直接设问或解题必用/);
+  assert.match(inputs[0], /考频 x\/y.*同卷只计一次/);
+  assert.doesNotMatch(inputs[0], /其他主题|试卷p4|试卷p5|12 分|考频待核对/);
   store.put("course", { ...course, knowledgeStale: true });
   assert.equal(examIndex(store, deck), undefined);
   assert.equal(examIndex(store, scope), undefined);
