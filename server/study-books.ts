@@ -10,10 +10,15 @@ import {
   type StudyScope,
   type StudyPart,
   type StudyClip,
+  type StudyVersion,
+  type StudyArchive,
 } from "../shared/study-notes.ts";
 import type { Store } from "./store.ts";
 
 export interface StudyBook extends StudyScope {
+  snapshot?: string;
+  archives?: StudyArchive[];
+  useExams?: boolean;
   origin?: StudyOrigin;
   id: string;
   sections: Record<string, string>;
@@ -22,6 +27,11 @@ export interface StudyBook extends StudyScope {
   missing: number[];
   elapsed: number;
   tokens?: number;
+}
+interface Snapshot extends StudyVersion {
+  bookId: string;
+  previous?: string;
+  missing?: number[];
 }
 interface Revision {
   id: string;
@@ -58,6 +68,14 @@ export class StudyBooks {
     if (!latest || (version && version !== latest)) return changed();
     return this.get(latest);
   }
+  isPersonalEdit(book: StudyBook, id: string, base: string) {
+    let revision = this.current(book, id);
+    while (revision.id !== base) {
+      if (!revision.part.edited || !revision.previous || revision.original) return false;
+      revision = this.get(revision.previous);
+    }
+    return true;
+  }
   parts(book: StudyBook) {
     return Object.values(book.sections)
       .map((v) => this.get(v).part)
@@ -71,6 +89,78 @@ export class StudyBooks {
       result.push(r.part);
     }
     return result;
+  }
+  // Snapshots reference immutable section revisions. Opening the timeline never
+  // loads the Markdown, attachments or earlier versions of unchanged sections.
+  record(book: StudyBook, label: string, changed: string[], savedAt = Date.now()) {
+    const id = randomUUID();
+    this.store.put<Snapshot>("studySnapshot", {
+      id,
+      bookId: book.id,
+      previous: book.snapshot,
+      sections: book.sections,
+      changed,
+      savedAt,
+      label,
+      request: book.request,
+      missing: book.missing,
+    });
+    book.snapshot = id;
+  }
+  ensureHistory(book: StudyBook) {
+    if (!book.snapshot && Object.keys(book.sections).length)
+      this.record(
+        book,
+        "原有笔记",
+        Object.keys(book.sections),
+        Math.max(...this.parts(book).map((p) => p.savedAt)),
+      );
+  }
+  private snapshot(book: StudyBook, id: string) {
+    const item = this.store.get<Snapshot>("studySnapshot", id);
+    if (!item || item.bookId !== book.id) throw Error("找不到这份笔记的历史版本");
+    return item;
+  }
+  versions(book: StudyBook) {
+    const versions: StudyVersion[] = [];
+    for (let id = book.snapshot; id; ) {
+      const item = this.snapshot(book, id);
+      versions.push(item);
+      id = item.previous;
+    }
+    return versions;
+  }
+  preview(book: StudyBook, id: string) {
+    return this.parts({ ...book, sections: this.snapshot(book, id).sections });
+  }
+  restoreBook(scope: StudyScope, expected: string, id: string) {
+    this.store.transaction(() => {
+      requireScope(this.store, scope);
+      const book = this.find(studyKey(scope));
+      if (!book || book.snapshot !== expected || id === expected) return changed();
+      if (this.store.get("studyJob", book.id)) throw Error("请先处理当前更新，或将待采纳稿存入历史");
+      const item = this.snapshot(book, id);
+      const ids = [...new Set([...Object.keys(book.sections), ...Object.keys(item.sections)])].filter(
+        (key) => book.sections[key] !== item.sections[key],
+      );
+      if (!ids.length) return;
+      for (const key of ids) {
+        if (!item.sections[key]) {
+          delete book.sections[key];
+          continue;
+        }
+        const { part, original, baselineId } = this.get(item.sections[key]);
+        if (part.id !== key) return changed();
+        this.put(book, key, { title: part.title, text: part.text, pages: part.pages }, part.clips, {
+          original,
+          baselineId,
+        });
+      }
+      book.missing = item.missing ?? book.missing;
+      book.request = item.request ?? book.request;
+      this.record(book, "恢复整篇", ids);
+      this.store.put("studyBook", book);
+    });
   }
   private put(
     book: StudyBook,
@@ -119,6 +209,8 @@ export class StudyBooks {
       const book = this.find(studyKey(scope));
       if (!book) throw Error("主笔记不存在");
       const current = this.current(book, id, version);
+      if (!("restore" in edit) && !different(edit, current.part)) return current.part;
+      this.ensureHistory(book);
       let next: StudyPart;
       if ("restore" in edit) {
         const old = this.history(book, id).find((r) => r.version === edit.restore);
@@ -129,7 +221,6 @@ export class StudyBooks {
           original,
         });
       } else {
-        if (!different(edit, current.part)) return current.part;
         const baselineId = current.baselineId || current.id;
         const base = this.get(baselineId);
         const modified = different(edit, base.original || base.part);
@@ -141,12 +232,14 @@ export class StudyBooks {
           modified ? { baselineId } : undefined,
         );
       }
+      this.record(book, "restore" in edit ? "恢复单节" : "手动编辑", [id]);
       this.store.put("studyBook", book);
       return next;
     });
   }
   compare(book: StudyBook, id: string, suggested: StudyContent) {
     const current = this.current(book, id);
+    if (!current.part.edited) return { id, version: current.id, suggested, merged: suggested, conflict: false };
     const baseline = current.baselineId ? this.get(current.baselineId) : current;
     const { merged, conflict } = mergeStudy(baseline.original || baseline.part, current.part, suggested);
     return { id, version: current.id, suggested, merged, conflict };

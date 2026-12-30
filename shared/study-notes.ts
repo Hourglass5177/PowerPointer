@@ -20,13 +20,41 @@ export interface StudyPart extends StudyContent {
   edited: boolean;
 }
 export interface Proposal {
+  outdated?: boolean;
   id: string;
   version: string;
   suggested: StudyContent;
   merged: StudyContent;
   conflict: boolean;
 }
+export interface StudyVersion {
+  id: string;
+  label: string;
+  savedAt: number;
+  changed: string[];
+  sections: Record<string, string>;
+  request?: string;
+}
+export interface StudyArchive {
+  id: string;
+  savedAt: number;
+  count: number;
+  request: string;
+}
+export interface ExamHit {
+  topic: string;
+  papers: number;
+  sources: { documentId: string; page: number; question: string; task?: string }[];
+}
+export interface StudyExams {
+  revision: string;
+  papers: number;
+  questions: number;
+  sections: Record<string, ExamHit[]>;
+}
 export interface StudyProgress {
+  accepted?: number;
+  examPapers?: number;
   live?: StudyLive;
   origin?: StudyOrigin;
   id: string;
@@ -52,6 +80,9 @@ export interface StudyLive {
   sentAt?: number;
 }
 export interface StudyView {
+  snapshot?: string;
+  archives?: StudyArchive[];
+  useExams?: boolean;
   origin?: StudyOrigin;
   parts: StudyPart[];
   progress?: StudyProgress;

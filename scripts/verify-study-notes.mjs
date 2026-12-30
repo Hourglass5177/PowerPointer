@@ -89,7 +89,9 @@ const tasks = new StudyTasks(
       text:
         requests.length === 1
           ? "## §1.1 通信与计算机网络 [1]\n### 一、网络协议\n1. **三要素**　语法、语义、同步。\n2. **作用**　约定通信双方怎样交换信息。\n## §1.2 计算机网络的演化 [2,3]\n### 一、电路交换\n1. 建立连接 → 传送数据 → 释放连接。\n2. 连接期间，双方独占分配到的带宽。\n3. 即使暂时没有数据要传，这部分带宽也一直占着。"
-          : "## §1.1 通信与计算机网络 [1]\n### 一、网络协议\n1. **三要素**　语法、语义、同步。\n2. 约定交换信息的规则。",
+          : input.prompt.includes("本次仅修订小节「§1.2")
+            ? "## §1.2 计算机网络的演化 [2,3]\n### 一、电路交换\n1. 先建立连接，再传输数据。\n2. 连接持续期间，链路预留带宽。"
+            : "## §1.1 通信与计算机网络 [1]\n### 一、网络协议\n1. **三要素**　语法、语义、同步。\n2. 约定交换信息的规则。",
     };
   },
   async (s) => s,
@@ -255,14 +257,51 @@ try {
   await click("更新本节");
   await reuse.uncheck();
   await click("生成修改建议");
-  await page.locator(".study-review select").selectOption("merge");
-  await click("采纳 1 节");
+  await page.getByLabel("本节处理方式").selectOption("merge");
+  await click("采纳本节");
   await page.locator(".study-part").getByText("约定交换信息的规则。").waitFor();
   await page.locator(".study-clip").waitFor();
   await page.getByText("我补充的例子", { exact: true }).waitFor();
   await page.locator(".study-actions button[title=历史版本]").first().click();
   await click("恢复此版本");
   await page.locator(".study-history").waitFor({ state: "hidden" });
+  const update = async () => {
+    await click("更新笔记");
+    await reuse.uncheck();
+    await click("生成修改建议");
+    await page.getByRole("button", { name: "全部采纳" }).waitFor();
+  };
+  await update();
+  await shot("review");
+  await click("下一节");
+  await click("看变化");
+  await click("采纳本节");
+  await page.getByText("1 节待采纳", { exact: true }).waitFor();
+  await click("稍后处理");
+  await page.locator(".study-copy").getByText("连接持续期间，链路预留带宽。").waitFor();
+  await click("存入历史");
+  await click("笔记历史");
+  await page.getByText("继续采纳").waitFor();
+  await shot("archive");
+  await click("继续采纳");
+  await click("采纳本节");
+  await page.locator(".study-copy").getByText("约定交换信息的规则。").waitFor();
+  await click("笔记历史");
+  await page.locator(".version-item").filter({ hasText: "恢复单节" }).click();
+  await click("对比当前");
+  await click("恢复整篇");
+  await click("确认恢复整篇");
+  await page.locator(".study-copy").getByText("我补充的例子", { exact: true }).waitFor();
+  await update();
+  await click("展开笔记");
+  await click("看变化");
+  await shot("review-wide");
+  await click("全部采纳");
+  await page.locator(".study-copy").getByText("约定交换信息的规则。").waitFor();
+  await page.locator(".study-copy").getByText("连接持续期间，链路预留带宽。").waitFor();
+  await click("对照课件");
+  assert.equal(tasks.view(scope).progress, undefined);
+  assert.equal(requests.length, 6);
   const book = tasks.view(scope);
   const last = book.parts.at(-1);
   tasks.books.edit(scope, last.id, last.version, {
@@ -423,7 +462,7 @@ try {
   assert.equal(crop.kind, "rectangle");
   assert.equal(crop.page, 3);
   assert.ok(crop.rect.every((n, i) => Math.abs(n - [11, 99, 170, 115][i]) < 2));
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 6);
   assert.deepEqual(errors, []);
   console.log("Study reader flow passed");
 } catch (error) {

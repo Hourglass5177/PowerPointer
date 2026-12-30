@@ -384,19 +384,29 @@ export function PartHistory({
 }) {
   const [versions, set] = useState<StudyPart[]>([]),
     [selected, choose] = useState(1),
+    [compare, toggle] = useState(false),
+    [restoring, setRestoring] = useState(false),
     [error, fail] = useState("");
+  const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    const controller = new AbortController();
     const params = new URLSearchParams({
       documentId: scope.documentId,
       ...(scope.courseId ? { courseId: scope.courseId } : {}),
     });
-    api<StudyPart[]>("/study/" + part.id + "/history?" + params)
+    api<StudyPart[]>("/study/" + part.id + "/history?" + params, { signal: controller.signal })
       .then(set)
-      .catch((e) => fail(e.message));
+      .catch((e) => {
+        if (!controller.signal.aborted) fail(e.message);
+      });
+    return () => controller.abort();
   }, [part.version, part.id, scope.documentId, scope.courseId]);
+  useEffect(() => {
+    if (versions.length) root.current?.scrollIntoView({ block: "start" });
+  }, [versions]);
   const old = versions[selected];
   return (
-    <div className="study-history">
+    <div className="study-history" ref={root}>
       <div className="study-row">
         <strong>本节历史</strong>
         <span className="flex-space" />
@@ -417,15 +427,29 @@ export function PartHistory({
               ) : null,
             )}
           </select>
+          <div className="study-row">
+            <button aria-pressed={compare} onClick={() => toggle(!compare)}>
+              {compare ? "查看正文" : "对比当前"}
+            </button>
+            <span className="flex-space" />
+            <small>恢复后保留当前版本</small>
+          </div>
           <h3>{old.title}</h3>
-          <StudyBody content={old} clips={old.clips} navigate={navigate} />
+          {compare ? (
+            <DiffText before={part.text} after={old.text} afterLabel="历史版本" />
+          ) : (
+            <StudyBody content={old} clips={old.clips} navigate={navigate} />
+          )}
           <button
             className="primary"
-            onClick={() =>
+            disabled={restoring}
+            onClick={() => {
+              setRestoring(true);
               onRestore(old.version)
                 .then(onClose)
                 .catch((e) => fail(e.message))
-            }
+                .finally(() => setRestoring(false));
+            }}
           >
             恢复此版本
           </button>
@@ -435,9 +459,17 @@ export function PartHistory({
   );
 }
 
-export function DiffText({ before, after }: { before: string; after: string }) {
+export function DiffText({
+  before,
+  after,
+  afterLabel = "新稿",
+}: {
+  before: string;
+  after: string;
+  afterLabel?: string;
+}) {
   const a = before.replace(clipPattern, "【个人摘录】").split("\n"),
-    b = after.split("\n");
+    b = after.replace(clipPattern, "【个人摘录】").split("\n");
   const incoming = new Set(b),
     old = new Set(a);
   return (
@@ -452,7 +484,7 @@ export function DiffText({ before, after }: { before: string; after: string }) {
         ))}
       </div>
       <div>
-        <strong>建议稿</strong>
+        <strong>{afterLabel}</strong>
         {b.map((line, i) => (
           <Fragment key={i}>
             {old.has(line) ? line : <ins>{line}</ins>}

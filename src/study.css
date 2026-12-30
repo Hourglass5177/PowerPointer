@@ -344,8 +344,7 @@
   margin-top: 6px;
   justify-content: flex-end;
 }
-.study-paper,
-.study-review section {
+.study-paper {
   max-width: 770px;
   margin: 0 auto;
   padding: 20px var(--study-gutter) 70px;
@@ -560,14 +559,6 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.study-review section {
-  padding-block: 13px;
-  border-bottom: 1px solid var(--line);
-}
-.study-review section h3 {
-  font-size: 16px;
-  margin: 6px 0 10px;
-}
 .study-diff {
   font-size: 14px;
   line-height: 1.75;
@@ -594,10 +585,6 @@
 .study-diff del {
   background: #fae7db;
   color: #883b27;
-}
-.study-confirm {
-  padding: 10px var(--study-gutter);
-  border-top: 1px solid var(--line);
 }
 @container study (min-width:660px) {
   .study-diff {

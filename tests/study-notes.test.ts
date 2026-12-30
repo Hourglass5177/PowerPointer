@@ -7,6 +7,7 @@ import { setImmediate as turn } from "node:timers/promises";
 import type { Document } from "../shared/types.ts";
 import { clipToken, mergeStudy, studyKey } from "../shared/study-notes.ts";
 import { StudyTasks } from "../server/study-tasks.ts";
+import { examIndex, examMatches } from "../server/study-exams.ts";
 import { parseStudy, studyBatches, splitStudyBatch } from "../server/study-content.ts";
 import { NotesService } from "../server/notes.ts";
 import { Store } from "../server/store.ts";
@@ -493,4 +494,114 @@ test("deduplicated pages stay traceable, off-range references and incomplete mat
   assert.throws(() => parseStudy("## 标题 [99]\n正文", batch.slices), /范围/);
   assert.throws(() => parseStudy("## 标题 [1]\n$$x", batch.slices), /不完整/);
   assert.deepEqual(parseStudy("## 标题 [1]\n正文", batch.slices).missing, [2]);
+});
+
+test("acceptance is atomic and pending sections survive restart, archiving, reopening and rollback", async (t) => {
+  const { tasks, store, open, inputs, reply } = fixture(t);
+  tasks.start(scope, options);
+  await turn();
+  const original = tasks.view(scope);
+  reply(async ({ prompt }) => ({
+    text: prompt.includes("本次仅修订小节「§1.2") ? "## §1.2 电路交换 [2,3]\n新二" : "## §1.1 协议 [1]\n新一",
+  }));
+  tasks.start(scope, { ...options, request: "按考频整理", sections: original.parts.map((p) => p.id) });
+  await turn();
+  const review = tasks.view(scope),
+    id = review.progress!.id;
+  assert.equal(review.progress?.state,"review");
+  assert.equal(review.proposals.length,2);
+  const choices = review.proposals.map(({ id, version }) => ({ id, version, choice: "merge" as const }));
+  assert.throws(
+    () => tasks.action(scope, id, "accept", [choices[0], { ...choices[1], version: "stale" }]),
+    /新版本/,
+  );
+  assert.equal(tasks.view(scope).snapshot, original.snapshot);
+  assert.throws(() => tasks.action(scope, id, "accept", [choices[0], choices[0]]));
+  tasks.action(scope, id, "accept", [choices[1]]);
+  tasks.close();
+  const next = open(),
+    view = () => next.view(scope);
+  assert.equal(view().proposals.length, 1);
+  assert.equal(view().progress?.accepted, 1);
+  assert.equal(view().proposals[0].id, choices[0].id);
+  assert.equal(view().parts[1].text, "新二");
+  assert.equal(view().parts[0].version, original.parts[0].version);
+  assert.throws(() => next.action(scope, id, "accept", [choices[1]]));
+  next.action(scope, id, "archive");
+  assert.equal(view().archives?.[0].count, 1);
+  assert.equal(view().progress, undefined);
+  assert.throws(() => next.reopen({ documentId: "b".repeat(64) }, id));
+  next.reopen(scope, id);
+  assert.equal(view().proposals[0].suggested.text, "新一");
+  next.action(scope, view().progress!.id, "accept", [choices[0]]);
+  assert.equal(view().request, "按考频整理");
+  const adopted = view().snapshot!;
+  const book = next.books.find(studyKey(scope))!;
+  assert.equal(next.books.versions(book).length, 3);
+  assert.throws(() => next.books.restoreBook(scope, original.snapshot!, adopted));
+  next.books.restoreBook(scope, adopted, original.snapshot!);
+  assert.deepEqual(
+    view().parts.map((p) => p.text),
+    original.parts.map((p) => p.text),
+  );
+  next.books.restoreBook(scope, view().snapshot!, adopted);
+  assert.deepEqual(
+    view().parts.map((p) => p.text),
+    ["新一", "新二"],
+  );
+  assert.equal(store.all("studyArchive").length, 0);
+  assert.equal(inputs.length, 3);
+  next.close();
+});
+test("published exam questions are scoped to selected papers, counted once per paper and matched to the batch", async (t) => {
+  const { tasks, store, inputs } = fixture(t);
+  const deck = { ...scope, courseId: "course" };
+  const ids = [scope.documentId, "p1", "p2", "p3", "p4", "p5"];
+  const course = {
+    id: deck.courseId,
+    knowledgeRevisionId: "guide",
+    documentIds: ids,
+    selectedDocumentIds: ids.slice(0, -1),
+  };
+  store.put("course", course);
+  for (const id of ids.slice(1)) store.put("document", { id, name: "试卷" + id, pages: 2 });
+  const q = (id: string, questionId: string, topic: string, kind = "exam") => ({
+    documentId: id,
+    questionId,
+    topics: [topic],
+    kind,
+    sourceIds: ["src" + id],
+  });
+  const guide = {
+    id: "guide",
+    courseId: "course",
+    state: "completed",
+    documentIds: ids,
+    frameworkSources: ids.slice(1).map((id) => ({ id: "src" + id, documentId: id, page: 2 })),
+    questions: [
+      q("p1", "1", "回退N步协议（GBN）"),
+      q("p1", "2", "GBN"),
+      { ...q("p2", "3", "GBN"), task: "根据累计确认推导窗口下界" },
+      q("p3", "1", "其他主题"),
+      q("p4", "4", "GBN", "exercise"),
+      q("p5", "1", "GBN"),
+    ],
+  };
+  store.put("knowledge", guide);
+  const index = examIndex(store, deck)!;
+  assert.equal(index.questions, 4);
+  assert.equal(index.papers, 3);
+  const matches = examMatches(index, "回退N步协议 GBN");
+  assert.equal(matches[0].papers, 2);
+  assert.equal(matches[0].sources.length, 3);
+  assert.equal(examMatches(index, "XGBN").length, 0);
+  store.page(scope.documentId, 1, "GBN 协议");
+  tasks.start(deck, { ...options, independent: true });
+  await turn();
+  assert.match(inputs[0], /2\/3/);
+  assert.match(inputs[0], /根据累计确认推导窗口下界/);
+  assert.doesNotMatch(inputs[0], /其他主题|试卷p4|试卷p5/);
+  store.put("course", { ...course, knowledgeStale: true });
+  assert.equal(examIndex(store, deck), undefined);
+  assert.equal(examIndex(store, scope), undefined);
 });

@@ -1,0 +1,310 @@
+.study .study-bar,
+.revision-actions,
+.study .pending-strip,
+.study-notice {
+  flex: none;
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 10px var(--study-gutter);
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+}
+.study .study-bar,
+.revision-actions {
+  display: grid;
+  gap: 10px;
+  overflow: auto;
+  max-height: 42%;
+}
+.study .study-bar > *,
+.revision-actions > *,
+.revision-body,
+.version-list {
+  width: 100%;
+  min-width: 0;
+  max-width: 740px;
+  margin: 0 auto;
+}
+.study .study-bar .back {
+  margin-left: -8px;
+  color: var(--muted);
+}
+.revision-count,
+.section-picker,
+.revision-tabs,
+.revision-buttons,
+.study-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.revision-count {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.revision-count strong {
+  font-size: 17px;
+  letter-spacing: 0.01em;
+}
+.revision-count span,
+.study .study-bar small,
+.version-item small,
+.revision-request,
+.study .study-exam p,
+.revision-actions p {
+  font-size: 12px;
+  color: var(--muted);
+}
+.study .study-bar select,
+.study .revision-actions select,
+.study .study-history select {
+  font: inherit;
+  min-height: 36px;
+  padding: 7px 8px;
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.study .section-picker select {
+  flex: 1;
+}
+.section-picker > button {
+  flex: none;
+}
+.study .section-picker button:disabled {
+  opacity: 0.36;
+}
+.revision-tabs {
+  padding: 3px;
+  border-radius: 9px;
+  gap: 2px;
+  background: var(--surface);
+}
+.study .revision-tabs button {
+  padding: 5px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.study .revision-tabs button[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 3px #382d1919;
+}
+.study .section-picker [aria-pressed="true"],
+.study-history button[aria-pressed="true"] {
+  background: var(--study-soft);
+  color: var(--accent);
+}
+.revision-body {
+  padding: 20px var(--study-gutter) 44px;
+}
+.study .revision-actions {
+  border-bottom: 0;
+  border-top: 1px solid var(--line);
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+.revision-buttons {
+  gap: 9px;
+}
+.study .revision-buttons button {
+  min-height: 39px;
+  flex: 1;
+  justify-content: center;
+  border-radius: 9px;
+  font-weight: 600;
+}
+.study .revision-buttons .secondary {
+  border: 1px solid var(--line);
+}
+.study .pending-strip,
+.study .study-notice {
+  background: var(--study-soft);
+  color: var(--accent);
+}
+.study-notice span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.study-notice button {
+  flex: none;
+}
+.version-list {
+  padding: 6px var(--study-gutter) 32px;
+  font-size: 13px;
+}
+.study .version-item {
+  position: relative;
+  display: grid;
+  width: 100%;
+  gap: 4px;
+  text-align: left;
+  justify-content: stretch;
+  padding: 16px 28px 16px 8px;
+  border-radius: 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.version-item strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+.version-item em {
+  margin-left: 8px;
+  color: var(--sage);
+  font-style: normal;
+  font-size: 12px;
+}
+.version-item > svg {
+  position: absolute;
+  right: 8px;
+  top: calc(50% - 8px);
+  color: var(--muted);
+}
+.study .version-item > span {
+  font-size: 13px;
+  color: var(--muted);
+}
+.study .version-item.archived {
+  padding-right: 8px;
+}
+.study .version-item.archived strong,
+.study .version-item.archived button {
+  color: var(--accent);
+}
+.study .version-item.archived button {
+  justify-self: start;
+  padding-left: 0;
+}
+.study .version-item.archived span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.revision-request {
+  margin-bottom: 15px;
+  line-height: 1.6;
+}
+.study .study-exam {
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 6px 0;
+  margin-top: 16px;
+  border-block: 1px solid var(--line);
+}
+.study-exam summary,
+.revision-request summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  list-style: none;
+  padding: 6px 0;
+  color: var(--accent);
+}
+.study-exam summary {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+.study-exam summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(-45deg);
+}
+.study-exam[open] > summary::before,
+.study-exam details[open] > summary::before {
+  transform: translateY(-3px) rotate(45deg);
+}
+.study-exam summary span {
+  margin-left: auto;
+  min-width: max-content;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.study-exam details > summary {
+  color: var(--text);
+}
+.study-exam details + details {
+  border-top: 1px solid var(--line);
+}
+.study .study-exam button {
+  text-align: left;
+  color: var(--accent);
+  justify-content: flex-start;
+  font-size: 12px;
+  line-height: 1.6;
+  padding-left: 15px;
+}
+.study-exam button svg {
+  flex: none;
+}
+.study-exam button span {
+  overflow-wrap: anywhere;
+}
+.study-history {
+  scroll-margin-top: 12px;
+}
+.study-history > select {
+  margin-block: 9px;
+}
+.study-history > button.primary {
+  margin-top: 12px;
+}
+.study .study-tools,
+.study .study-bar,
+.study .revision-actions,
+.study .version-list {
+  font-variant-numeric: tabular-nums;
+}
+.study .study-review button {
+  transition:
+    background-color 0.14s,
+    color 0.14s,
+    box-shadow 0.14s;
+}
+.study .study-review :focus-visible,
+.study .study-exam :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+@container study (max-width:360px) {
+  .study .study-tools {
+    gap: 1px;
+    padding-inline: 6px;
+  }
+  .study .study-tools button {
+    font-size: 12px;
+    padding-inline: 5px;
+  }
+  .study .study-tools .study-type {
+    min-width: 25px;
+  }
+  .study .study-bar,
+  .study .revision-actions {
+    gap: 7px;
+  }
+  .study .revision-tabs button {
+    padding-inline: 7px;
+  }
+  .study .study-bar .study-row {
+    gap: 3px;
+  }
+}
+@media (pointer: coarse) {
+  .study .study-review button,
+  .study .study-review select,
+  .study .study-exam summary {
+    min-height: 42px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .study .study-review button {
+    transition: none;
+  }
+}

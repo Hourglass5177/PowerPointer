@@ -10,24 +10,18 @@ import {
   type StudySource,
   type StudyOrigin,
   type StudyView,
+  type StudyExams,
 } from "../shared/study-notes.ts";
 import type { AISettings, Rect } from "../shared/types.ts";
 import { api } from "./api.ts";
 import { ModelSelect } from "./AIControls.tsx";
 import { Icon } from "./controls.tsx";
 import { subscribeLive } from "./liveEvents.ts";
+import { StudyReview, StudyTimeline, ExamLinks } from "./StudyRevisions.tsx";
 import { NotesPane } from "./NotesPane.tsx";
 import type { NotesController } from "./useNotes.ts";
 import type { Reader } from "./useReader.ts";
-import {
-  DiffText,
-  NoteArticle,
-  PageLinks,
-  PartHistory,
-  savedDraft,
-  SectionEditor,
-  StudyBody,
-} from "./StudyArticle.tsx";
+import { NoteArticle, PageLinks, PartHistory, savedDraft, SectionEditor, StudyBody } from "./StudyArticle.tsx";
 
 function clock(ms: number) {
   const t = Math.floor(ms / 1000);
@@ -59,6 +53,7 @@ function Progress({ p }: { p: StudyProgress }) {
         <small>{clock(p.elapsed + Math.max(0, p.started ? now - p.started : 0))}</small>
       </div>
       <Origin origin={p.origin} />
+      {!!p.examPapers && <small>已连接课程总览 · {p.examPapers} 份试卷</small>}
       {live?.sentAt && (
         <div className="study-stream">
           <div>
@@ -102,8 +97,7 @@ type Props = {
   onNavigate: () => void;
   active: boolean;
 };
-type Panel = "contents" | "generate" | "compare" | "model";
-type Choice = "skip" | "merge" | "replace";
+type Panel = "contents" | "generate" | "compare" | "model" | "timeline";
 const clipTabs = new RecentViews<boolean>(24);
 export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate, active }: Props) {
   const scope = useMemo(
@@ -137,7 +131,34 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
   const [source, setSource] = useState<StudySource | null>();
   const [reuse, setReuse] = useState(true);
   const [configured, setSettings] = useState<AISettings>();
-  const [choices, choose] = useState<Record<string, { choice: Choice; version: string }>>({});
+  const [notice, tell] = useState("");
+  const [exams, setExams] = useState<StudyExams | null>();
+  const [examPreference, setExamPreference] = useState<boolean>();
+  const useExams = examPreference ?? view?.useExams ?? true;
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => tell(""), 4400);
+    return () => clearTimeout(t);
+  }, [notice]);
+  const examRevision = r.course?.knowledgeRevisionId;
+  const stale = r.course?.knowledgeStale;
+  const selectedFiles = r.course?.selectedDocumentIds.join(",");
+  useEffect(() => {
+    if (!scope.courseId || !examRevision || stale) {
+      setExams(null);
+      return;
+    }
+    const controller = new AbortController();
+    const query = new URLSearchParams({ documentId: scope.documentId, courseId: scope.courseId });
+    api<StudyExams | null>("/study/exams?" + query, { signal: controller.signal })
+      .then((v) => {
+        if (!controller.signal.aborted) setExams(v);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setExams(null);
+      });
+    return () => controller.abort();
+  }, [scope, examRevision, stale, selectedFiles, view?.snapshot]);
   const [confirmDrop, askDrop] = useState(false);
   const [font, setFont] = useState(() =>
     Math.min(23, Math.max(13, Number(localStorage.getItem("study-font")) || 16)),
@@ -218,20 +239,22 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
   }, [notes.selected]);
   useEffect(() => {
     askDrop(false);
-    choose({});
   }, [p?.id]);
   useEffect(() => {
-    if (p?.state === "review" && !editing) setPanel("compare");
-  }, [p?.state]);
+    if (p?.state === "review" && !editing && sessionStorage.getItem("study-later:" + key) !== p.id)
+      setPanel("compare");
+  }, [p?.state, p?.id]);
   useEffect(() => {
     if (!p && (panel === "compare" || panel === "model")) setPanel(undefined);
   }, [p, panel]);
 
   const review = panel === "compare" && p?.state === "review";
+  const timeline = panel === "timeline" && !!parts.length;
   const { capture } = useReadingPosition({
     root: scroll,
     key: posKey,
-    active: active && !activeClips && !review && !editing && !!(parts.length || view?.preview.length),
+    active:
+      active && !activeClips && !review && !timeline && !editing && !!(parts.length || view?.preview.length),
     layout: wide + ":" + font + ":" + !!parts.length,
     onSection: setCurrent,
   });
@@ -256,8 +279,9 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
     setBusy(true);
     setError("");
     try {
-      await api("/study/" + path, { method, body: JSON.stringify({ ...scope, ...body }) });
+      const response = await api("/study/" + path, { method, body: JSON.stringify({ ...scope, ...body }) });
       if (offline) await load();
+      return response;
     } finally {
       setBusy(false);
     }
@@ -265,15 +289,29 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
   const act = async (action: string, extra: object = {}) => {
     if (!p) return;
     try {
-      await send("action", { id: p.id, action, ...extra });
+      const result = await send("action", { id: p.id, action, ...extra });
+      if (action === "accept") {
+        if (result.remaining) return;
+        tell("新稿已采纳，原文已存入笔记历史");
+      } else if (action === "archive") tell("待采纳稿已存入笔记历史");
       setPanel(undefined);
       askDrop(false);
     } catch (e) {
       setError((e as Error).message);
     }
   };
+  const manage = async (path: "restore" | "reopen", id: string) => {
+    try {
+      await send(path, path === "reopen" ? { id } : { version: id, current: view!.snapshot });
+      setPanel(path === "reopen" ? "compare" : undefined);
+      if (path === "restore") tell("已恢复整篇，之前的正文仍保存在历史中");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
   const toggle = (next: Panel) => setPanel((old) => (old === next ? undefined : next));
   const generate = (ids: string[], fill = false) => {
+    tell("");
     setError("");
     showHistory("");
     setTargets(ids);
@@ -287,6 +325,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
       await send("start", {
         conversationId: r.conversationId || undefined,
         independent: !reuse,
+        useExams,
         sections: targets,
         supplement,
         request: requirements || "",
@@ -347,7 +386,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
           {targets.length === 1
             ? parts.find((s) => s.id === targets[0])?.title
             : "共 " + targets.length + " 节"}{" "}
-          · 生成后逐节确认
+          · 新稿可全部或逐节采纳
         </small>
       )}
       <label className="study-requirements">
@@ -376,6 +415,18 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
           {source && <small>{source.title}</small>}
         </label>
       )}
+      {exams && (
+        <label className="study-reuse" title="结合本批知识点匹配总览的试题索引，按试卷去重。">
+          <input type="checkbox" checked={useExams} onChange={(e) => setExamPreference(e.target.checked)} />
+          <span>参考总览试题</span>
+          <small>
+            {exams.papers} 份试卷 · {exams.questions} 条记录
+          </small>
+        </label>
+      )}
+      {!exams && scope.courseId && /考频|试卷|真题/.test(requirements || "") && (
+        <small>{stale ? "请先更新课程总览，核对最新试卷。" : "当前总览暂无可引用的试题索引。"}</small>
+      )}
       {picker}
       <button className="primary study-start" disabled={!model || busy} onClick={start}>
         <Icon name="edit" size={16} />
@@ -396,13 +447,6 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
       ))}
     </nav>
   );
-  const selected =
-    view?.proposals.flatMap((q) => {
-      const select = choices[q.id];
-      return select && select.version === q.version && select.choice !== "skip"
-        ? [{ id: q.id, ...select }]
-        : [];
-    }) || [];
   return (
     <section
       aria-label="课件笔记"
@@ -433,6 +477,20 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
         {!activeClips && !!parts.length && (
           <>
             <button
+              title="笔记历史"
+              aria-label="笔记历史"
+              disabled={!!editing}
+              aria-pressed={timeline}
+              onClick={() => {
+                capture();
+                showHistory("");
+                toggle("timeline");
+              }}
+            >
+              <Icon name="history" size={17} />
+            </button>
+            <button
+              disabled={!!editing || review || timeline}
               title="笔记目录"
               aria-label="笔记目录"
               aria-pressed={panel === "contents"}
@@ -503,7 +561,43 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
             </div>
           </div>
         )}
-        {p && (
+        {notice && !p && !timeline && !editing && (
+          <div className="study-notice" role="status">
+            <Icon name="check" size={15} />
+            <span>{notice}</span>
+            <button
+              onClick={() => {
+                tell("");
+                setPanel("timeline");
+              }}
+            >
+              查看历史
+            </button>
+            <button aria-label="关闭提示" onClick={() => tell("")}>
+              <Icon name="close" size={14} />
+            </button>
+          </div>
+        )}
+        {p?.state === "review" && !review && !timeline && (
+          <div className="study-row pending-strip">
+            <strong>{view?.proposals.length} 节待采纳</strong>
+            <span className="flex-space" />
+            <button disabled={busy} onClick={() => act("archive")}>
+              存入历史
+            </button>
+            <button
+              className="primary"
+              disabled={!!editing}
+              onClick={() => {
+                sessionStorage.removeItem("study-later:" + key);
+                setPanel("compare");
+              }}
+            >
+              查看新稿
+            </button>
+          </div>
+        )}
+        {p && p.state !== "review" && !timeline && (
           <div className="study-task">
             <Progress p={p} />
             <div className="study-row">
@@ -523,90 +617,55 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
                 <>
                   <button onClick={() => askDrop(true)}>放弃{p.updating ? "修改" : "草稿"}</button>
                   <span className="flex-space" />
-                  {p.state === "review" ? (
-                    <button className="primary" disabled={!!editing} onClick={() => toggle("compare")}>
-                      {review ? "返回正文" : "查看修改"}
+                  {p.state === "partial" && !!view?.preview.length && (
+                    <button disabled={busy} onClick={() => act("keep")}>
+                      保留已完成
                     </button>
-                  ) : (
-                    <>
-                      {p.state === "partial" && !!view?.preview.length && (
-                        <button disabled={busy} onClick={() => act("keep")}>
-                          保留已完成
-                        </button>
-                      )}
-                      <button onClick={() => toggle("model")}>模型</button>
-                      <button
-                        className="primary"
-                        disabled={busy || !model}
-                        onClick={() => act("continue", { settings: effectiveSettings })}
-                      >
-                        {p.state === "partial" ? "补读" : "继续整理"}
-                      </button>
-                    </>
                   )}
+                  <button onClick={() => toggle("model")}>模型</button>
+                  <button
+                    className="primary"
+                    disabled={busy || !model}
+                    onClick={() => act("continue", { settings: effectiveSettings })}
+                  >
+                    {p.state === "partial" ? "补读" : "继续整理"}
+                  </button>
                 </>
               )}
             </div>
             {panel === "model" && picker}
           </div>
         )}
-        {review && (
-          <div className="study-review">
-            <div className="study-scroll">
-              {view?.proposals.map((q) => {
-                const part = parts.find((s) => s.id === q.id)!;
-                const choice = choices[q.id]?.version === q.version ? choices[q.id].choice : "skip";
-                const draft = savedDraft(part);
-                return (
-                  <section key={q.id}>
-                    <h3>{part.title}</h3>
-                    {draft && <p className="study-warning">有本机草稿，请先返回正文保存或取消编辑。</p>}
-                    {q.conflict && <p className="study-warning">这节有重叠修改。合并时保留你改过的行。</p>}
-                    <DiffText before={part.text} after={q.suggested.text} />
-                    <div className="study-row">
-                      <select
-                        aria-label={part.title + " 处理方式"}
-                        disabled={!!draft}
-                        value={choice}
-                        onChange={(e) =>
-                          choose({
-                            ...choices,
-                            [q.id]: { version: q.version, choice: e.target.value as Choice },
-                          })
-                        }
-                      >
-                        <option value="skip">保留原文</option>
-                        <option value="merge">合并，保留手改</option>
-                        <option value="replace">采用建议稿，保留摘录</option>
-                      </select>
-                    </div>
-                    {choice === "merge" && (
-                      <StudyBody content={q.merged} clips={part.clips} navigate={navigate} />
-                    )}
-                  </section>
-                );
-              })}
-            </div>
-            <div className="study-row study-confirm">
-              <small>其余小节保留原文</small>
-              <button
-                className="primary"
-                disabled={
-                  !selected.length ||
-                  busy ||
-                  selected.some((s) => !!savedDraft(parts.find((x) => x.id === s.id)!))
-                }
-                onClick={() => act("accept", { choices: selected })}
-              >
-                采纳 {selected.length} 节
-              </button>
-            </div>
-          </div>
+        {timeline && view && (
+          <StudyTimeline
+            key={view.snapshot}
+            scope={scope}
+            view={view}
+            busy={busy}
+            navigate={navigate}
+            close={() => setPanel(undefined)}
+            restore={(id) => manage("restore", id)}
+            reopen={(id) => manage("reopen", id)}
+          />
+        )}
+        {review && view && p && (
+          <StudyReview
+            key={p.id}
+            view={view}
+            busy={busy}
+            navigate={navigate}
+            close={() => {
+              sessionStorage.setItem("study-later:" + key, p.id);
+              setPanel(undefined);
+            }}
+            accept={(choices) => act("accept", { choices })}
+            archive={() => act("archive")}
+          />
         )}
         {!!parts.length && !review && panel === "generate" && !p && (
           <div className="study-config">{composer}</div>
         )}
-        {view && !first && !review && (
+        {view && !first && !review && !timeline && (
           <div className={"study-layout" + (panel === "contents" ? " with-contents" : "")}>
             {panel === "contents" && contents}
             <div className="study-scroll" ref={scroll} data-position={posKey}>
@@ -655,6 +714,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
                           <h2>{s.title}</h2>
                         </div>
                         <StudyBody content={s} clips={s.clips} navigate={navigate} />
+                        {exams && <ExamLinks exams={exams} id={s.id} r={r} navigate={navigate} />}
                         <div className="study-row study-actions" data-no-pick="">
                           <PageLinks pages={s.pages} scope={scope} name={name} navigate={navigate} />
                           <span className="flex-space" />

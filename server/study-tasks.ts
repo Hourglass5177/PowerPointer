@@ -6,6 +6,7 @@ import {
   type StudyContent,
   type StudyScope,
   type StudyView,
+  type Proposal,
   type StudyProgress,
   type StudyLive,
 } from "../shared/study-notes.ts";
@@ -24,8 +25,10 @@ import { changed, requireScope, StudyBooks, type StudyBook } from "./study-books
 import { retryAI } from "./ai-retry.ts";
 import { studyContext, studySource, type StudyAnchor } from "./study-context.ts";
 import { StudySession } from "./study-session.ts";
+import { examIndex, examEvidence, type ExamIndex } from "./study-exams.ts";
 
 export type StudyOptions = {
+  useExams?: boolean;
   settings: AISettings;
   request: string;
   sections: string[];
@@ -34,6 +37,7 @@ export type StudyOptions = {
   independent?: boolean;
 };
 interface Job extends StudyOptions {
+  basedOn?: Record<string, string>;
   planned?: boolean;
   anchor?: StudyAnchor;
   id: string;
@@ -111,7 +115,15 @@ export class StudyTasks {
         j.batches.filter((b) => b.section === id).flatMap((b) => b.result || []),
         true,
       );
-      return draft ? [this.books.compare(book, id, draft)] : [];
+      if (!draft) return [];
+      const result: Proposal = this.books.compare(book, id, draft);
+      if (
+        j.basedOn?.[id] &&
+        j.basedOn[id] !== result.version &&
+        !this.books.isPersonalEdit(book, id, j.basedOn[id])
+      )
+        result.outdated = true;
+      return [result];
     });
   }
   view(scope: StudyScope): StudyView {
@@ -120,6 +132,9 @@ export class StudyTasks {
       job = this.job(id);
     return {
       parts: book ? this.books.parts(book) : [],
+      snapshot: book?.snapshot,
+      archives: book?.archives,
+      useExams: job?.useExams ?? book?.useExams,
       missing: book?.missing || [],
       request: job?.request ?? book?.request,
       origin: book?.origin,
@@ -166,7 +181,17 @@ export class StudyTasks {
     };
     const { conversationId, independent, ...options } = input;
     const anchor = independent ? undefined : studySource(this.store, scope, conversationId);
-    this.launch({ id: key, scope, ...options, anchor, sections, pages, progress, batches: [] });
+    this.launch({
+      id: key,
+      scope,
+      ...options,
+      anchor,
+      sections,
+      pages,
+      progress,
+      batches: [],
+      basedOn: book?.sections,
+    });
   }
   private launch(j: Job) {
     const controller = new AbortController();
@@ -269,7 +294,9 @@ export class StudyTasks {
       });
     if (!context) j.progress.origin = undefined;
     try {
-      await this.generateBatches(j, signal, texts, details, parts, show, session);
+      const exams = j.useExams === false ? undefined : examIndex(this.store, j.scope);
+      j.progress.examPapers = exams?.papers;
+      await this.generateBatches(j, signal, texts, details, parts, show, session, exams);
     } finally {
       await session?.close();
     }
@@ -282,6 +309,7 @@ export class StudyTasks {
     parts: StudyView["parts"],
     show: (message: string) => void,
     session?: StudySession,
+    exams?: ExamIndex,
   ) {
     const {
       settings,
@@ -317,7 +345,14 @@ export class StudyTasks {
         batch.result = [];
         batch.missing = pages.filter((p) => details.get(p)?.visual);
       } else {
-        const prompt = (materials?: string) => studyPrompt(batch, texts, j.request, title, tail, materials);
+        const evidence =
+          exams &&
+          examEvidence(
+            exams,
+            [title, ...slices.map((s) => texts.get(s.page)?.slice(s.start, s.end))].join("\n"),
+          );
+        const prompt = (materials?: string) =>
+          studyPrompt(batch, texts, j.request, title, tail, materials, evidence);
         const activity = (stage: string) => show(stage + " · " + group);
         const active = this.running.get(j.id)!;
         active.live = { pages };
@@ -437,7 +472,7 @@ export class StudyTasks {
       throw Error("课件中没有可整理的正文，请检查提取结果或切换读图模型");
     } else if (j.sections.length) {
       j.progress.state = "review";
-      j.progress.message = "修改待确认";
+      j.progress.message = "新稿待采纳";
     } else {
       show("保存笔记");
       this.finish(j);
@@ -455,32 +490,90 @@ export class StudyTasks {
         elapsed: 0,
         missing: [],
       };
+      this.books.ensureHistory(book);
+      const modified: string[] = [];
       if (j.sections.length) {
         const proposals = this.proposals(j, book);
+        if (!choices?.length || new Set(choices.map((c) => c.id)).size !== choices.length) return changed();
         for (const c of choices || []) {
           const p = proposals.find((p) => p.id === c.id);
           if (!p || p.version !== c.version) return changed();
+          if (p.outdated && c.choice === "merge") throw Error("当前正文已换版，请核对后选择采用新稿");
           this.books.adopt(book, c.id, c.version, p.suggested, c.choice);
+          modified.push(c.id);
         }
       } else {
         if (!j.supplement && Object.keys(book.sections).length) return changed();
         const contents = this.contents(j);
         if (!contents.length) throw Error("还没有可保存的内容");
-        for (const p of contents) this.books.append(book, p);
+        for (const p of contents) modified.push(this.books.append(book, p).id);
         book.missing = j.progress.missing;
       }
       book.settings = j.settings;
+      book.request = j.request;
+      book.useExams = j.useExams;
       book.origin = j.progress.origin;
       book.tokens = j.progress.tokens;
       book.elapsed = elapsed(j.progress);
+      const label = j.sections.length ? "采纳新稿" : j.supplement ? "补读缺页" : "首次生成";
+      this.books.record(book, label, modified);
+      this.store.put("studyBook", book);
+      const remaining = j.sections.filter((id) => !modified.includes(id));
+      if (!remaining.length) this.store.remove("studyJob", j.id);
+      else {
+        // Persist only unresolved sections, atomically with the adopted versions.
+        this.store.put<Job>("studyJob", {
+          ...j,
+          sections: remaining,
+          batches: j.batches.filter((b) => b.section && remaining.includes(b.section)),
+          progress: { ...j.progress, accepted: (j.progress.accepted || 0) + modified.length },
+        });
+      }
+    });
+  }
+  private archive(j: Job) {
+    this.store.transaction(() => {
+      const book = this.books.find(j.id);
+      if (!book || this.store.get<Job>("studyJob", j.id)?.progress.id !== j.progress.id) return changed();
+      const id = j.progress.id;
+      // A shelved review only needs its answers, never the original page payload.
+      this.store.put("studyArchive", {
+        id,
+        job: {
+          ...j,
+          pages: [],
+          batches: j.batches.map((b) => ({ section: b.section, slices: [], result: b.result })),
+        },
+      });
+      book.archives = [
+        { id, savedAt: Date.now(), count: j.sections.length, request: j.request },
+        ...(book.archives || []),
+      ];
       this.store.put("studyBook", book);
       this.store.remove("studyJob", j.id);
     });
   }
+  reopen(scope: StudyScope, id: string) {
+    const key = studyKey(scope);
+    this.store.transaction(() => {
+      requireScope(this.store, scope);
+      const book = this.books.find(key),
+        archived = this.store.get<{ job: Job }>("studyArchive", id);
+      if (!book?.archives?.some((x) => x.id === id) || archived?.job.id !== key || this.job(key))
+        return changed();
+      const job = archived.job;
+      job.progress.id = randomUUID();
+      book.archives = book.archives.filter((x) => x.id !== id);
+      this.store.put("studyJob", job);
+      this.store.put("studyBook", book);
+      this.store.remove("studyArchive", id);
+    });
+    this.notify(key);
+  }
   action(
     scope: StudyScope,
     id: string,
-    action: "stop" | "continue" | "discard" | "keep" | "accept",
+    action: "stop" | "continue" | "discard" | "keep" | "accept" | "archive",
     choices?: PickChange[],
     settings?: AISettings,
   ) {
@@ -492,7 +585,8 @@ export class StudyTasks {
       return;
     }
     if (this.running.has(key)) throw Error("正在整理，请先停止任务");
-    if (action === "discard") this.store.remove("studyJob", key);
+    if ((action === "archive" || action === "discard") && j.progress.state === "review") this.archive(j);
+    else if (action === "discard") this.store.remove("studyJob", key);
     else if (action === "accept" && j.progress.state === "review" && choices?.length) this.finish(j, choices);
     else if (action === "keep" && j.progress.state === "partial" && !j.sections.length) this.finish(j);
     else if (action === "continue" && j.progress.state !== "review") {
