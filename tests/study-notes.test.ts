@@ -561,7 +561,8 @@ test("notes scale detail by importance and omit unsupported frequency for new an
   const revised = studyPrompt(batch, texts, request, "§2.5 窗口", undefined, "本批课件目录");
   for (const prompt of [fresh, revised]) {
     assert.match(prompt, /五星.*关键推导.*四星.*三星/);
-    assert.match(prompt, /一、二星.*一句.*短表/);
+    assert.match(prompt, /一、二星.*简洁定义.*短表/);
+    assert.match(prompt, /课件顺序.*术语.*定义.*例题放在对应知识点后.*例【卷名 - 题号】/);
     assert.match(prompt, /明确不考.*精简.*后续必需/);
     assert.match(prompt, /只按课件重点.*省去考频/);
     assert.match(prompt, /只有题型或统计不足时只标星级/);
