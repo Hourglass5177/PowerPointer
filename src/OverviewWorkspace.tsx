@@ -9,7 +9,7 @@ import { Icon } from "./controls.tsx";
 import { GuidePromptPreview } from "./GuidePresetEditor.tsx";
 import { useGuideChat } from "./useGuideChat.ts";
 import { aiErrorMessage } from "../shared/ai-errors.ts";
-import { GuideStatus, GuideTokens } from "./GuideProgress.tsx";
+import { GuideStatus, GuideTokens, ReviewLog, reviewLabel } from "./GuideProgress.tsx";
 import { InspectSource } from "./chat/Citation.tsx";
 import { GuideText, jumpTo, useLocation } from "./GuideText.tsx";
 import { GuideInput, GuideModelControls, Dialogue } from "./GuideDiscussion.tsx";
@@ -87,6 +87,11 @@ export function OverviewWorkspace({
   const doc = useLocation("doc:" + key + ":" + view?.id, !!view?.summary, highlight);
   const visibleNav = nav === "目录" && !view?.summary ? "资料" : nav;
   const ready = !!view?.summary;
+  const preview = ready && view?.state !== "completed";
+  const reviewing = o.task?.phase === "reviewing" && o.task.state !== "completed";
+  const review = reviewing ? o.progress?.review || o.task?.review : undefined;
+  const canPreview = !!(reviewing && o.task?.summary);
+  const statusTitle = review ? reviewLabel(review) : undefined;
   const show = (p?: Pane) => {
     c.setGenerating(p === "generate");
     o.setDetails(p === "records");
@@ -113,6 +118,10 @@ export function OverviewWorkspace({
   }, []);
   const focus = () => requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
   const attach = (text: string, id?: string) => {
+    if (id && id === view?.id && preview) {
+      message("审稿结束或保留此稿后，即可基于这份总览提问。");
+      return;
+    }
     c.attach(text, id);
     show("chat");
     focus();
@@ -120,7 +129,15 @@ export function OverviewWorkspace({
   const openVersion = (v: KnowledgeRevision) => {
     o.setSelectedHistory(v.id);
     o.setHistory(v.id !== current?.id);
-    show(v.id !== current?.id && current ? "compare" : undefined);
+    show(v.state === "completed" && v.id !== current?.id && current ? "compare" : undefined);
+  };
+  const keepDraft = async () => {
+    const kept = await o.keep();
+    if (!kept) return;
+    o.setSelectedHistory(kept.id);
+    o.setHistory(kept.publication === "draft");
+    show(kept.publication === "draft" && current ? "compare" : undefined);
+    message(kept.publication === "draft" ? "已保留新稿，可对照后采用" : "已保留当前稿");
   };
   const askHere = () => {
     if (view && view.id !== c.revision?.id) c.newConversation(view.id);
@@ -250,7 +267,8 @@ export function OverviewWorkspace({
   useEffect(() => {
     if (o.building && pane === "generate") show("task");
     if (wasBuilding.current && !o.building && o.task?.state === "completed") {
-      message("总览整理完成");
+      if (o.task.publication !== "draft" && o.selectedHistory === o.task.id) o.setHistory(false);
+      message(o.task.review?.stage === "kept" ? "已保留当前稿" : "总览整理完成");
       if (pane === "task") show(o.task.publication === "draft" ? "versions" : undefined);
     }
     wasBuilding.current = o.building;
@@ -298,30 +316,40 @@ export function OverviewWorkspace({
   const progress = o.task && (
     <>
       <GuideStatus task={o.task} live={o.progress} elapsed={duration(o.elapsed)} />
-      {o.building ? (
-        <button disabled={o.busy} onClick={o.stop}>
-          暂停生成
-        </button>
-      ) : o.task.state !== "completed" ? (
-        <>
-          <button disabled={o.busy} onClick={o.resume}>继续生成</button>
-          {!ready && (
-            <button disabled={o.busy} onClick={() => { show(); c.setGenerating(true); focus(); }}>
-              修改要求并重新生成
-            </button>
-          )}
-        </>
-      ) : (
-        <button onClick={() => openVersion(o.task!)}>查看结果</button>
-      )}
       {o.task.error && <p className="guide-error">{aiErrorMessage(o.task.error)}</p>}
-      <button onClick={() => show("records")}>执行详情</button>
+      <div className="guide-task-actions">
+        {canPreview && !preview && (
+          <button className="primary" onClick={() => openVersion(o.task!)}>预览草稿</button>
+        )}
+        {canPreview && (
+          <button disabled={o.busy} onClick={() => void keepDraft()}>
+            {o.building ? "结束审稿并保留" : "保留此稿"}
+          </button>
+        )}
+        {o.building ? (
+          <button disabled={o.busy} onClick={o.stop}>{reviewing ? "暂停审稿" : "暂停生成"}</button>
+        ) : o.task.state !== "completed" ? (
+          <>
+            {review?.stage !== "attention" && (
+              <button disabled={o.busy} onClick={o.resume}>{reviewing ? "继续审稿" : "继续生成"}</button>
+            )}
+            {!current && (
+              <button disabled={o.busy} onClick={() => { show(); o.setHistory(false); c.setGenerating(true); focus(); }}>
+                修改要求并重新生成
+              </button>
+            )}
+          </>
+        ) : (
+          <button onClick={() => openVersion(o.task!)}>查看结果</button>
+        )}
+        <button onClick={() => show("records")}>执行详情</button>
+      </div>
     </>
   );
   const versions = o.revisions
     .filter((v) => v.kind === "guide")
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  const draft = versions.find((v) => v.publication === "draft" && v.summary && v.baseRevisionId === current?.id);
+  const draft = versions.find((v) => v.publication === "draft" && v.state === "completed" && v.summary && v.baseRevisionId === current?.id);
   const active = o.progress?.active?.[0];
   return (
     <InspectSource.Provider value={inspect}>
@@ -451,7 +479,7 @@ export function OverviewWorkspace({
           {ready && (
             <button className="guide-version" onClick={() => show("versions")} aria-label="总览版本">
               <Icon name="history" size={15} />
-              {o.history ? "历史版本" : draft ? "有待查看的草稿" : "当前总览"}
+              {preview ? "草稿预览" : view?.publication === "draft" ? "总览草稿" : o.history ? "历史版本" : draft ? "有待查看的草稿" : "当前总览"}
               <Icon name="down" size={12} />
             </button>
           )}
@@ -462,22 +490,24 @@ export function OverviewWorkspace({
                 show();
               }}
             >
-              返回当前稿
+              {current ? "返回当前稿" : "返回进度"}
             </button>
           )}
           {o.building && (
-            <button className="guide-running" onClick={() => show("task")} title={active?.title}>
+            <button className="guide-running" onClick={() => show("task")} title={statusTitle || active?.title}>
               <span className="status-dot" />
-              {active?.title || "整理中"} · {o.progress?.completed ?? o.task?.analyzedDocumentIds?.length ?? 0}/
-              {o.task?.documentIds.length} · {duration(o.elapsed)}
+              {statusTitle || `${active?.title || "整理中"} · ${o.progress?.completed ?? o.task?.analyzedDocumentIds?.length ?? 0}/${o.task?.documentIds.length}`} · {duration(o.elapsed)}
             </button>
           )}
           {!o.building && o.task && ["paused", "failed", "partial"].includes(o.task.state) && (
             <button onClick={() => show("task")}>查看进度</button>
           )}
+          {ready && canPreview && !preview && (
+            <button className="guide-preview-button" onClick={() => openVersion(o.task!)}>预览草稿</button>
+          )}
           <span className="guide-spacer" />
-          {ready && pane !== "generate" && pane !== "chat" && <GuideModelControls r={r} o={o} />}
-          {ready && !o.building && (
+          {ready && !reviewing && !preview && pane !== "generate" && pane !== "chat" && <GuideModelControls r={r} o={o} />}
+          {ready && !preview && !o.building && (
             <button
               className="guide-customize"
               disabled={o.busy}
@@ -492,7 +522,7 @@ export function OverviewWorkspace({
               更新总览{o.stale && <span aria-hidden="true" className="guide-has-change" />}
             </button>
           )}
-          {ready && (
+          {ready && !preview && (
             <button
               className="guide-chat-toggle"
               aria-pressed={pane === "chat"}
@@ -529,12 +559,23 @@ export function OverviewWorkspace({
                     <span> / </span>
                     {view.guide?.preset.name} · {view.documentIds.length} 份资料 · {dateLabel(view.createdAt)}
                   </div>
+                  {preview && (
+                    <div className="guide-preview-note">
+                      <span>{o.building ? "草稿会随审稿进度更新" : "已保存的草稿"}</span>
+                      <button onClick={() => show("task")}>查看进度</button>
+                      {view.id === o.task?.id && (
+                        <button disabled={o.busy} onClick={() => void keepDraft()}>
+                          {o.building ? "结束审稿并保留" : "保留此稿"}
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <GuideText key={view.id} id={view.id} revision={view} reader={r} attach={attach} />
                   <div className="guide-end">
-                    <button onClick={askHere}>
+                    {!preview && <button onClick={askHere}>
                       <Icon name="chat" size={15} />
                       基于此稿提问
-                    </button>
+                    </button>}
                     <button onClick={() => doc.current?.scrollTo({ top: 0 })}>回到开头</button>
                   </div>
                 </>
@@ -635,10 +676,14 @@ export function OverviewWorkspace({
                   )}
                   {pane === "versions" && (
                     <div className="guide-versions">
+                      {view?.review && view.state === "completed" && <div className="guide-version-review">
+                        <strong>{reviewLabel(view.review)}</strong>
+                        <ReviewLog review={view.review} />
+                      </div>}
                       {versions.map((v) => (
                         <button key={v.id} onClick={() => (v.summary ? openVersion(v) : show("task"))}>
                           <strong>
-                            {v.id === current?.id ? "当前总览" : v.publication === "draft" ? "草稿" : "历史版本"} ·{" "}
+                            {v.state !== "completed" ? v.summary ? "草稿预览" : "生成进度" : v.id === current?.id ? "当前总览" : v.publication === "draft" ? "草稿" : "历史版本"} ·{" "}
                             {v.guide?.preset.name}
                           </strong>
                           <small>
@@ -675,6 +720,7 @@ export function OverviewWorkspace({
                           {issue}
                         </p>
                       ))}
+                      {view.review && <ReviewLog review={view.review} />}
                       <GuideChanges
                         key={view.id}
                         base={current}

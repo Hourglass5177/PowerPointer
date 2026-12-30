@@ -56,6 +56,8 @@ export function guideForView(r: KnowledgeRevision): KnowledgeRevision {
   if (r.kind !== "guide") return r;
   return {
     ...r,
+    // The rendered question index is already included in the final Markdown.
+    questions: undefined,
     frameworkSources: referenced(r.summary, [
       ...(r.frameworkSources || []),
       ...r.pages.flatMap((p) => p.sources || []),

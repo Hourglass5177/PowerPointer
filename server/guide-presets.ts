@@ -18,4 +18,4 @@ export function saveGuidePreset(store: Store, id: string | undefined, value: unk
   return store.put("guidePreset", { ...guidePresetSchema.parse(value), id: id || randomUUID(), builtin: !!id && defaultGuidePresets.some(p => p.id === id), updatedAt: new Date().toISOString() });
 }
 export function guideSystem(preset: GuidePreset, learnerRequest = "") { return `${instructions}\n\n${guideTeaching(preset, learnerRequest)}`; }
-export function guidePreview(preset: GuidePreset) { return { system: guideSystem(preset), stages: guideStages, settings: { ...preset.settings, depth: preset.depth, images: preset.images, parallel: preset.parallel }, evidence: "资料正文、来源索引、人工备注随各阶段任务作为独立证据消息提供；它们不会进入系统人格指令。" }; }
+export function guidePreview(preset: GuidePreset) { return { system: guideSystem(preset), stages: { plan: guideStages.plan, evidence: guideStages.evidence, synthesis: guideStages.synthesis, edit: guideStages.edit, verify: guideStages.verify }, settings: { ...preset.settings, depth: preset.depth, images: preset.images, parallel: preset.parallel }, evidence: "资料正文、来源索引、人工备注随各阶段任务作为独立证据消息提供；它们不会进入系统人格指令。" }; }

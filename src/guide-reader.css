@@ -8,6 +8,125 @@
   scrollbar-gutter: auto;
   container: overview / inline-size;
 }
+.guide-review-setting,
+.guide-preview-note,
+.guide-task-actions,
+.guide-review-setting label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.guide-review-setting {
+  margin-top: 10px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--line);
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.guide-review-setting label {
+  color: var(--text);
+}
+.guide-review-setting select {
+  padding: 4px 7px;
+  height: 30px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.guide-review-setting > span {
+  flex: 1 1 155px;
+}
+.guide-preview-note {
+  padding: 10px 12px;
+  color: var(--muted);
+  background: var(--surface);
+  border-left: 2px solid var(--sage);
+  font-size: 13px;
+  margin-bottom: 18px;
+}
+.guide-preview-note > span {
+  flex: 1 1 142px;
+}
+.guide-preview-note button,
+.guide-reader .guide-preview-button {
+  color: var(--accent);
+  font-weight: 500;
+}
+.guide-task-actions {
+  margin: 14px 0;
+  font-size: 13px;
+}
+.guide-task-actions button {
+  min-height: 34px;
+  padding: 7px 10px;
+}
+.guide-task-actions button:not(.primary):not(:last-child) {
+  border: 1px solid var(--line);
+}
+.guide-task-actions button:last-child {
+  color: var(--muted);
+}
+.guide-review-log {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.guide-review-log summary {
+  cursor: pointer;
+  padding: 9px 0;
+  font-weight: 500;
+}
+.guide-review-log summary:hover,
+.guide-review-log details[open] summary {
+  color: var(--accent);
+}
+.guide-review-log ul {
+  padding-left: 18px;
+  margin: 0 0 10px;
+  color: var(--muted);
+}
+.guide-review-log li + li {
+  margin-top: 5px;
+}
+.guide-version-review {
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+.guide-rail-body .guide-progress {
+  margin: 0;
+  padding: 14px;
+}
+.guide-rail-body .guide-progress-top {
+  flex-direction: column;
+  align-items: start;
+  gap: 6px;
+}
+.guide-rail-body .guide-progress-top > span {
+  flex-wrap: wrap;
+}
+.guide-progress p.guide-error {
+  color: var(--accent);
+}
+.guide-reader .guide-head .guide-running {
+  max-width: min(100%, 30em);
+}
+@container overview (max-width: 640px) {
+  .guide-reader .guide-head .guide-running {
+    text-align: left;
+    order: 2;
+    flex-basis: 100%;
+  }
+  .guide-task-actions button, .guide-preview-note button {
+    min-height: 40px;
+  }
+  .guide-review-setting > span {
+    flex-basis: 100%;
+  }
+}
 
 .guide-window-quote {
   margin: 0 0 12px;

@@ -12,8 +12,8 @@ import { ContinuousKnowledgeReader } from "./knowledge-reader.ts";
 import { READING_VERSION, GUIDE_VERSION, sameSources, restoreReadingProgress, createReadingSession, checkpoint } from "./knowledge-sessions.ts";
 import { GlobalGuideReader } from "./global-guide.ts";
 import type { KnowledgeEngineFactory } from "./knowledge-runtime.ts";
-import { TargetGuideReader, coverageFrom } from "./target-guide.ts";
-import { TARGET_GUIDE_VERSION, guideStages } from "../shared/guide.ts";
+import { TargetGuideReader, coverageFrom, keepGuideDraft } from "./target-guide.ts";
+import { defaultReviewLimit, maxReviewLimit, TARGET_GUIDE_VERSION, guideStages } from "../shared/guide.ts";
 import { guidePreset } from "./guide-presets.ts";
 import { materialSnapshots, sameMaterialNotes } from "./material-context.ts";
 import { createGuideConversation, guideTurn } from "./guide-conversations.ts";
@@ -23,9 +23,10 @@ import { retryAI } from "./ai-retry.ts";
 import { prepareGuideBackground } from "./learning-background.ts";
 
 export type KnowledgeGenerator = (input: { prompt: string; documentId?: string; page?: number; settings: AISettings; signal: AbortSignal }) => Promise<string>;
-export interface KnowledgeOptions { documentIds?: string[]; overviewOnly?: boolean; force?: boolean; kind?: "guide" | "legacy"; presetId?: string; learnerRequest?: string; conversationId?: string; requestId?: string }
+export interface KnowledgeOptions { reviewLimit?: number; documentIds?: string[]; overviewOnly?: boolean; force?: boolean; kind?: "guide" | "legacy"; presetId?: string; learnerRequest?: string; conversationId?: string; requestId?: string }
 const CACHE_VERSION = "chapter-v3";
 export class KnowledgeService {
+  private runningGuides = new Map<string, Promise<void>>();
   private guideProgress = new Map<string, import("../shared/guide.ts").GuideProgress>();
   private tasks = new Map<string, AbortController>();
   constructor(private store: Store, private courses: CourseService, private generate: KnowledgeGenerator, private notify: () => void, private engine?: KnowledgeEngineFactory, private publishTurn?: (turn: Turn) => void, private prepareBackground?: (revision: KnowledgeRevision) => void) {
@@ -62,9 +63,11 @@ export class KnowledgeService {
   }
   start(courseId: string, settings: AISettings, options: KnowledgeOptions = {}) {
     const c = this.courses.get(courseId);
+    const limit = options.reviewLimit ?? defaultReviewLimit;
+    if (!Number.isInteger(limit) || limit < 0 || limit > maxReviewLimit) throw Error("审稿轮数超出范围");
     const previousRequest = options.requestId && this.list(courseId).find(r => r.requestId === options.requestId);
     if (previousRequest) {
-      if ((previousRequest.guide?.learnerRequest || "") !== (options.learnerRequest?.trim() || "") || options.conversationId && previousRequest.conversationId !== options.conversationId) throw Error("重复请求内容不一致");
+      if ((options.reviewLimit !== undefined && (previousRequest.review?.limit ?? defaultReviewLimit) !== limit) || (previousRequest.guide?.learnerRequest || "") !== (options.learnerRequest?.trim() || "") || options.conversationId && previousRequest.conversationId !== options.conversationId) throw Error("重复请求内容不一致");
       return previousRequest;
     }
     const documentIds = [...new Set(options.documentIds || c.selectedDocumentIds)];
@@ -74,7 +77,7 @@ export class KnowledgeService {
     const guide = options.kind === "guide";
     const preset = guide ? guidePreset(this.store, options.presetId) : undefined;
     const materials = guide ? materialSnapshots(this.store, documentIds, courseId) : [];
-    const sameGoal = (r: KnowledgeRevision) => !!r.guide && (r.guide.learnerRequest || "") === (options.learnerRequest?.trim() || "") && r.conversationId === options.conversationId && r.guide.preset.id === preset?.id && r.guide.preset.updatedAt === preset.updatedAt && sameMaterialNotes(r.guide.materials, materials);
+    const sameGoal = (r: KnowledgeRevision) => !!r.guide && (r.review?.limit ?? defaultReviewLimit) === limit && (r.guide.learnerRequest || "") === (options.learnerRequest?.trim() || "") && r.conversationId === options.conversationId && r.guide.preset.id === preset?.id && r.guide.preset.updatedAt === preset.updatedAt && sameMaterialNotes(r.guide.materials, materials);
     const mode = guide ? "course" : options.overviewOnly ? "overview" : options.documentIds ? "chapters" : "course";
     if (active) {
       if (active.state === "paused") throw Error("正在暂停，请稍后再试");
@@ -93,6 +96,7 @@ export class KnowledgeService {
       state: "building", pages: [], total: documentIds.reduce((n, id) => n + this.store.document(id)!.pages, 0),
       chapters: options.overviewOnly ? available : documentIds.map(documentId => ({ documentId, summary: "", state: "queued", completed: 0, failed: 0, total: this.store.document(documentId)!.pages })),
       summary: "", createdAt: new Date().toISOString(), settings: { ...settings, agentTools: guide, webSearch: guide && settings.webSearch !== false },
+      review: guide ? { limit, stage: limit ? "full" : "skipped", rounds: [] } : undefined,
       guide: preset ? { preset: { ...preset, settings: { connectionId: settings.connectionId, model: settings.model, reasoningEffort: settings.reasoningEffort, webSearch: settings.webSearch } }, materials, learnerRequest: options.learnerRequest?.trim() || "" } : undefined,
       force: options.force, cacheVersion: guide ? TARGET_GUIDE_VERSION : this.engine ? READING_VERSION : CACHE_VERSION, resultVersion: 0, reused: 0,
     };
@@ -128,7 +132,7 @@ export class KnowledgeService {
         node.checkpoint=checkpoint(node,"context",current.checkpoint.completed);
         this.store.put("knowledgeSession",node);
         const fresh:KnowledgeRevision={...current, id:randomUUID(), baseRevisionId:current.id, publication:"adopted",
-          conversationId:undefined, requestId:undefined, requestTurnId:undefined,sourceTurnId:undefined,reviewSessionId:undefined,
+          conversationId:undefined, requestId:undefined, requestTurnId:undefined,sourceTurnId:undefined,reviewSessionId:undefined,review:undefined,
           courseSessionId:node.id,checkpoint:node.checkpoint,summary,frameworkSources:sources,
           createdAt:new Date().toISOString(),summaryUpdatedAt:new Date().toISOString()};
         this.courses.save({...course,knowledgeRevisionId:fresh.id, knowledgeStale:false});
@@ -196,7 +200,7 @@ export class KnowledgeService {
     node.level = "course"; node.guide = guide;
     node.turns = [{ id: randomUUID(), key: "guide", prompt: turn.question, answer: summary, sources: valid, pages: [], images: [], state: "completed" }];
     node.checkpoint = checkpoint(node, "context", coverage.reduce((n, c) => n + new Set([...c.textPages, ...c.imagePages]).size, 0)); this.store.put("knowledgeSession", node);
-    const revision: KnowledgeRevision = { ...structuredClone(base), documentIds, courseDocumentIds: [...documentIds], total, questions, coverage, pages: base.pages.filter(p => documentIds.includes(p.documentId)), chapters: base.chapters.filter(c => documentIds.includes(c.documentId)), tasks: base.tasks?.filter(t => documentIds.includes(t.documentId)), analyzedDocumentIds: documentIds.filter(id => valid.some(s => s.documentId === id && (s.text || s.image))), id: randomUUID(), conversationId, sourceTurnId: turn.id, requestTurnId: undefined, requestId: undefined, baseRevisionId: course.knowledgeRevisionId, publication: "draft", state: issues.length ? "partial" : "completed", qualityIssues: issues, error: issues.length ? `改稿仍需修订：${issues.join("；")}` : undefined, summary, summaryUpdatedAt: new Date().toISOString(), createdAt: new Date().toISOString(), courseSessionId: node.id, checkpoint: node.checkpoint, reviewSessionId: reviewer.id, frameworkSources: valid, settings: { ...base.settings, model:turn.model, connectionId:turn.connectionId, reasoningEffort:turn.reasoningEffort, webSearch:turn.snapshot.webSearch }, resultVersion: 0 };
+    const revision: KnowledgeRevision = { ...structuredClone(base), review: undefined, documentIds, courseDocumentIds: [...documentIds], total, questions, coverage, pages: base.pages.filter(p => documentIds.includes(p.documentId)), chapters: base.chapters.filter(c => documentIds.includes(c.documentId)), tasks: base.tasks?.filter(t => documentIds.includes(t.documentId)), analyzedDocumentIds: documentIds.filter(id => valid.some(s => s.documentId === id && (s.text || s.image))), id: randomUUID(), conversationId, sourceTurnId: turn.id, requestTurnId: undefined, requestId: undefined, baseRevisionId: course.knowledgeRevisionId, publication: "draft", state: issues.length ? "partial" : "completed", qualityIssues: issues, error: issues.length ? `改稿仍需修订：${issues.join("；")}` : undefined, summary, summaryUpdatedAt: new Date().toISOString(), createdAt: new Date().toISOString(), courseSessionId: node.id, checkpoint: node.checkpoint, reviewSessionId: reviewer.id, frameworkSources: valid, settings: { ...base.settings, model:turn.model, connectionId:turn.connectionId, reasoningEffort:turn.reasoningEffort, webSearch:turn.snapshot.webSearch }, resultVersion: 0 };
     revision.guide = structuredClone(node.guide);
     this.save(revision, true);
     if (!issues.length) this.store.put("conversation", { ...this.store.conversation(conversationId)!, guideRevisionId: revision.id });
@@ -210,8 +214,10 @@ export class KnowledgeService {
   }
   resume(id: string, retryFailed = false, settings?: AISettings) {
     const r = this.get(id);
+    if (r.state === "completed") return r;
+    if (r.review?.stage === "attention") throw Error("请先查看草稿中的待确认问题。");
     if (this.engine && (![READING_VERSION, GUIDE_VERSION, TARGET_GUIDE_VERSION].includes(r.cacheVersion || "") || settings && this.fingerprint(settings, r.cacheVersion) !== this.fingerprint(r.settings, r.cacheVersion)))
-      return this.start(r.courseId, settings || r.settings, { documentIds: r.documentIds, overviewOnly: r.mode === "overview", kind: r.kind, presetId: r.guide?.preset.id, learnerRequest: r.guide?.learnerRequest, conversationId: r.conversationId });
+      return this.start(r.courseId, settings || r.settings, { documentIds: r.documentIds, overviewOnly: r.mode === "overview", kind: r.kind, reviewLimit: r.review?.limit, presetId: r.guide?.preset.id, learnerRequest: r.guide?.learnerRequest, conversationId: r.conversationId });
     const active = this.list(r.courseId).find(x => this.tasks.has(x.id));
     if (active) {
       if (active.id === id && active.state !== "paused") return active;
@@ -229,8 +235,31 @@ export class KnowledgeService {
     }
     r.state = "building"; r.error = undefined; this.save(r, true); void this.run(id); return r;
   }
+  async finishReview(id: string) {
+    const revision = this.get(id);
+    if (revision.state === "completed") return revision;
+    if (revision.kind !== "guide" || revision.phase !== "reviewing" ||
+      revision.cacheVersion !== TARGET_GUIDE_VERSION || (revision.state === "building" && !revision.summary))
+      throw Error("请等待完整草稿生成。");
+    const running = this.runningGuides.get(id);
+    if (running) {
+      this.tasks.get(id)?.abort();
+      await running;
+    }
+    return this.keepDraft(id);
+  }
+  keepDraft(id: string) {
+    if (this.tasks.has(id)) throw Error("正在暂停，请稍后保留草稿。");
+    return this.store.transaction(() => {
+      const revision = this.get(id);
+      if (revision.state === "completed") return revision;
+      return this.save(keepGuideDraft(this.store, revision), true);
+    });
+  }
   cancel(id: string) {
-    const r = this.get(id); this.tasks.get(id)?.abort();
+    const r = this.get(id);
+    if (r.state !== "building") return r;
+    this.tasks.get(id)?.abort();
     return this.save({ ...r, state: "paused", chapters: r.chapters.map(c => c.state === "reading" || c.state === "summarizing" ? { ...c, state: "paused" } : c) }, true);
   }
   private async run(id: string) {
@@ -247,8 +276,10 @@ export class KnowledgeService {
             timer ||= setTimeout(() => { timer = undefined; this.notify(); }, 650);
           })
           : new GlobalGuideReader(this.store, this.engine, save);
-        await reader.run(id, signal);
-      } finally { clearTimeout(timer); this.guideProgress.delete(id); this.tasks.delete(id); }
+        const running = reader.run(id, signal);
+        this.runningGuides.set(id, running);
+        await running;
+      } finally { this.runningGuides.delete(id); clearTimeout(timer); this.guideProgress.delete(id); this.tasks.delete(id); }
       return;
     }
     if (this.engine && this.get(id).cacheVersion === READING_VERSION) {

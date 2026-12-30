@@ -69,9 +69,9 @@ export function guideTurn(c: Conversation, r: KnowledgeRevision, prior?: Turn): 
   return {
     ...prior, id: prior?.id || r.requestTurnId || randomUUID(), conversationId: c.id,
     guideRevisionId: r.id, question: prior?.question || r.guide?.learnerRequest || `生成${r.guide?.preset.name || "课程"}总览`,
-    answer: r.summary, createdAt: prior?.createdAt || r.createdAt,
+    answer: r.state === "completed" ? r.summary : "", createdAt: prior?.createdAt || r.createdAt,
     snapshot: prior?.snapshot || { documentId: r.documentIds[0], documentIds: [...r.documentIds], courseId: r.courseId, conversationId: c.id, page: 1, rotation: 0, selectedText: "", scope: "full", extraPages: [], images: [], sources: [], ...r.settings },
-    toolSources: referenced(r.summary, r.frameworkSources || []), model: r.settings.model, reasoningEffort: r.settings.reasoningEffort,
+    toolSources: r.state === "completed" ? referenced(r.summary, r.frameworkSources || []) : [], model: r.settings.model, reasoningEffort: r.settings.reasoningEffort,
     state: r.state === "building" ? "generating" : r.state === "paused" ? "stopped" : r.state === "completed" ? "completed" : "failed",
     error: r.error, durationMs: r.elapsedMs,
   };

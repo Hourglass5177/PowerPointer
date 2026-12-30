@@ -8,7 +8,10 @@ import { readFileSync, readdirSync, writeFileSync, existsSync, mkdtempSync, mkdi
 import os from "node:os";
 import path from "node:path";
 import { Store } from "../server/store.ts";
-import { planningOutline, selectEvidence, TargetGuideReader, normalizeGuideLinks, parseGuidePlan } from "../server/target-guide.ts";
+import { KnowledgeService } from "../server/knowledge.ts";
+import type { CourseService } from "../server/courses.ts";
+import { applyReview } from "../server/guide-review.ts";
+import { keepGuideDraft, planningOutline, selectEvidence, TargetGuideReader, normalizeGuideLinks, parseGuidePlan } from "../server/target-guide.ts";
 import { defaultGuidePresets, TARGET_GUIDE_VERSION } from "../shared/guide.ts";
 import { confirmMaterialPurpose, materialContext, materialSnapshots, saveMaterialNote } from "../server/material-context.ts";
 import { checkpoint, createReadingSession } from "../server/knowledge-sessions.ts";
@@ -29,14 +32,14 @@ function fixture(retryOptions: RetryOptions = { wait: async () => {}, random: ()
   const calls: { sid: string; input: ReadInput }[] = []; let active = 0, max = 0;
   let after = (_input: ReadInput) => {};
   let before = (_sid: string, _input: ReadInput) => {};
-  let reviewIssues = (): string[] => [];
+  let reviewIssues = (): { edits?: unknown[]; issues: string[] } => ({ issues: [] });
   const factory = (): KnowledgeEngine => ({ capacity: async () => 32000, outline: async () => "", close: async () => {}, read: async (sid, input, signal) => {
     signal.throwIfAborted(); const s = store.get<KnowledgeReadSession>("knowledgeSession", sid)!;
     const done = s.turns.find(t => t.key === input.key && t.state === "completed"); if (done) return done;
     calls.push({ sid, input });
     before(sid, input);
     if (input.key.startsWith("evidence")) { active++; max = Math.max(max, active); await new Promise(r => setTimeout(r, 15)); active--; signal.throwIfAborted(); }
-    const answer = input.key.startsWith("review:") ? JSON.stringify({ issues: reviewIssues() }) : input.key.startsWith("questions-") ? JSON.stringify({ complete: true, questions: [1, 2].map(n => ({ questionId: `二、1（${n}）`, type: "构造题", topics: ["自动机"], task: "构造并运行", points: null, scoreGroup: { questionId: "二、1", points: 8 }, sourceIds: [input.sources![0].id] })) }) : input.key.startsWith("plan") ? JSON.stringify({ documents: docs.map(d => ({ documentId: d.id, purpose: "lecture", focus: "核心概念", pages: [1, 2] })) }) : (input.key.startsWith("guide:teaching-repair") ? `修订稿${input.key}\n` : "") + (input.sources || []).map(s => `[第${s.page}页](source:${s.id})`).join(" ");
+    const answer = input.key.startsWith("review:") ? JSON.stringify(reviewIssues()) : input.key.startsWith("questions-") ? JSON.stringify({ complete: true, questions: [1, 2].map(n => ({ questionId: `二、1（${n}）`, type: "构造题", topics: ["自动机"], task: "构造并运行", points: null, scoreGroup: { questionId: "二、1", points: 8 }, sourceIds: [input.sources![0].id] })) }) : input.key.startsWith("plan") ? JSON.stringify({ documents: docs.map(d => ({ documentId: d.id, purpose: "lecture", focus: "核心概念", pages: [1, 2] })) }) : (input.key.startsWith("guide") ? "待解释的术语\n段落二\n段落三\n后续章节\n" : "") + (input.sources || []).map(s => `[第${s.page}页](source:${s.id})`).join(" ");
     const turn: KnowledgeReadTurn = { id: randomUUID(), key: input.key, prompt: input.prompt, sources: input.sources || [], answer, state: "completed", images: [], pages: [] };
     s.turns.push(turn); s.checkpoint = checkpoint(s, "context"); store.put("knowledgeSession", s); after(input); return turn;
   } });
@@ -156,16 +159,99 @@ test("小资料也经过教学审稿，新学习分支继承结果与目标而�
     assert.equal((await contexts.ensureDocument(result.checkpoint!, f.docs[0].id, r.settings, new AbortController().signal)).sessionId, seed.sessionId);
   } finally { f.clean(); }
 });
-test("审稿持续修订直到通过，超过旧两轮限制且每次使用最新草稿", async () => {
-  const f = fixture(); let reviews = 0;
+test("初稿可提前阅读，首轮局部编辑，复核仅发送相关行，默认至多两轮", async () => {
+  const f = fixture();
   try {
-    f.review(() => ++reviews < 5 ? [`修订问题${reviews}`] : []);
-    const r = f.create(); await f.reader.run(r.id, new AbortController().signal);
-    const result = f.store.get<KnowledgeRevision>("knowledge", r.id)!;
-    assert.equal(result.state, "completed", result.error); assert.deepEqual(result.qualityIssues, []);
-    const repairs = f.calls.filter(c => c.input.key.startsWith("guide:teaching-repair:"));
-    assert.equal(repairs.length, 4); assert.equal(reviews, 5);
-    repairs.slice(1).forEach((call, i) => assert.ok(call.input.prompt.includes(repairs[i].input.key)));
+    let n = 0;
+    f.review(() => ({ issues: [], edits: [{
+      line: 1, before: n++ === 0 ? "待解释的术语" : "第一稿", after: n === 1 ? "第一稿" : "第二稿", reason: "解释术语"
+    }] }));
+    const r = f.create();
+    await f.reader.run(r.id, new AbortController().signal);
+    const saved = f.store.get<KnowledgeRevision>("knowledge", r.id)!;
+    assert.equal(saved.state, "completed", saved.error);
+    assert.equal(n, 2);
+    assert.match(saved.summary, /^第二稿/);
+    assert.equal(saved.review?.rounds.length, 2);
+    assert.ok(f.updates.some(v => v.state === "building" && v.summary.startsWith("待解释的术语") && v.frameworkSources?.length));
+    const calls = f.calls.filter(c => c.input.key.startsWith("review:"));
+    assert.match(calls[0].input.prompt, /后续章节/);
+    assert.doesNotMatch(calls[1].input.prompt, /后续章节/);
+    assert.match(calls[1].input.prompt, /第一稿/);
+    assert.equal(f.calls.filter(c => c.input.key.startsWith("guide")).length, 1);
+    assert.equal(f.store.get<KnowledgeReadSession>("knowledgeSession",saved.checkpoint!.sessionId)?.turns.at(-1)?.answer, saved.summary);
+  } finally { f.clean(); }
+});
+
+test("可关闭审稿或指定上限，没有修改时立即完成", async () => {
+  for (const limit of [0,1,4]) {
+    const f = fixture();
+    try {
+      const r = f.create();
+      r.review = { limit, stage: "full", rounds: [] };
+      f.store.put("knowledge", r);
+      f.review(() => ({ issues: [], edits: limit === 1 ?
+        [{ line: 1, before: "待解释的术语", after: "已解释", reason: "补充概念" }] : [] }));
+      await f.reader.run(r.id, new AbortController().signal);
+      const saved = f.store.get<KnowledgeRevision>("knowledge", r.id)!;
+      assert.equal(saved.state, "completed", saved.error);
+      assert.equal(f.calls.filter(c => c.input.key.startsWith("review:")).length, Math.min(1,limit));
+      assert.equal(saved.review?.stage,limit ? "done" : "skipped");
+      if (limit === 1) assert.match(saved.summary,/^已解释/);
+    } finally { f.clean(); }
+  }
+});
+
+test("局部编辑要求精确定位，拒绝未知引用、跨段修改和复核范围外的编辑", () => {
+  const text = "甲甲 [来源](source:a)\n乙";
+  const sources = [{id:"a",documentId:"doc",page:1,text:"课件"}];
+  for (const [line,before,after] of [[1,"甲","替换"],[1,"甲甲","错误\n换行"],[1,"source:a","source:fake"],[2,"乙","丙"]]) {
+    const result = applyReview(text, JSON.stringify({edits:[{line,before,after,reason:"更正"}]}),new Set([1]),sources,["doc"]);
+    assert.equal(result.body,text);
+    assert.equal(result.round.pending?.length,1);
+  }
+  assert.ok(applyReview(text,"无效",new Set(),sources,["doc"]).round.pending?.length);
+});
+
+test("暂停后只继续复核，提前结束会中断模型并保存最后完整的局部修改", async () => {
+  const f = fixture();
+  try {
+    const abort = new AbortController();
+    f.review(() => ({issues: [],edits: [{line:1,before:"待解释的术语",after:"分层协议",reason:"解释网络分层"}]}));
+    f.before((_,input) => {
+      if (input.key.startsWith("review:patch-v1:2:")) {
+        abort.abort();
+        abort.signal.throwIfAborted();
+      }
+    });
+    const task = f.create();
+    await f.reader.run(task.id,abort.signal);
+    const paused = f.store.get<KnowledgeRevision>("knowledge",task.id)!;
+    assert.equal(paused.state,"paused");
+    assert.equal(paused.review?.rounds.length,1);
+    assert.match(paused.summary,/分层协议/);
+    const calls: string[] = [];
+    let started!: () => void;
+    const reviewing = new Promise<void>(resolve => { started = resolve; });
+    const service = new KnowledgeService(f.store,{get: () => f.course} as unknown as CourseService,
+      async () => { throw Error("意外的模型调用"); }, () => {}, () => ({
+        outline: async () => "", close: async () => {},
+        read: async (_,input,signal) => {
+          calls.push(input.key);
+          started();
+          return new Promise((_,reject) => signal.addEventListener("abort",() => reject(signal.reason), {once:true}));
+        },
+      }));
+    service.resume(task.id);
+    await reviewing;
+    const saved = await service.finishReview(task.id);
+    assert.equal(saved.state,"completed",saved.error);
+    assert.equal(saved.review?.stage,"kept");
+    assert.match(saved.summary,/分层协议/);
+    assert.equal(service.cancel(task.id).state,"completed");
+    assert.equal((await service.finishReview(task.id)).summary,saved.summary);
+    assert.equal(calls.length,1);
+    assert.match(calls[0],/^review:patch-v1:2:/);
   } finally { f.clean(); }
 });
 
@@ -343,15 +429,23 @@ test("总览快速查阅直接返回，清理只移除已结束任务的工具�
   } finally { f.clean(); }
 });
 
-test("连续审稿给出同一问题时暂停并保留最新草稿", async () => {
+test("审稿遗留问题时保留最新稿，手动结束无需再请求模型", async () => {
   const f = fixture();
   try {
-    f.review(() => ["第三章缺少例子"]);
+    f.review(() => ({ issues: ["第三章缺少例子"], edits: [
+      {line:1, before:"待解释的术语",after:"修订稿",reason:"解释术语"},
+    ] }));
     const rev = f.create();
     await f.reader.run(rev.id, new AbortController().signal);
     const saved = f.store.get<KnowledgeRevision>("knowledge", rev.id)!;
-    assert.equal(saved.state, "paused"); assert.ok(saved.summary.includes("修订稿"));
-    assert.equal(f.calls.filter(c => c.input.key.startsWith("guide:teaching-repair")).length, 1);
+    assert.equal(saved.state, "paused");
+    assert.match(saved.summary, /^修订稿/);
+    assert.equal(saved.review?.stage,"attention");
     assert.equal(f.store.get<Course>("course", f.course.id)?.knowledgeRevisionId, undefined);
+    const kept = keepGuideDraft(f.store,saved);
+    assert.equal(kept.state,"completed");
+    assert.equal(kept.review?.stage,"kept");
+    assert.match(kept.summary,/^修订稿/);
+    assert.equal(f.calls.filter(c => c.input.key.startsWith("review:")).length,1);
   } finally { f.clean(); }
 });

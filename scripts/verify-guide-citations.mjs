@@ -74,10 +74,12 @@ try {
   page.setDefaultTimeout(5000);
   const generations = [];
   let revisions = [revision];
-  let refresh;
+  let refresh, progress;
   await page.routeWebSocket("**/api/live", (socket) =>
     socket.onMessage((message) => {
       const { type, id, channel } = JSON.parse(message);
+      if (type === "subscribe" && channel === "/api/reading/events")
+        progress = (knowledge) => socket.send(JSON.stringify({ id, data: { sessions: [], turns: [], knowledge } }));
       if (type === "subscribe" && channel === "/api/ai/events")
         socket.send(JSON.stringify({ id, data: { changedAt: Date.now() } }));
       if (type === "subscribe" && channel === "/api/conversations/chat/events") {
@@ -99,6 +101,13 @@ try {
     if (url.pathname === "/api/courses/course/knowledge" && route.request().method() === "POST") {
       generations.push(route.request().postDataJSON());
       return route.fulfill({ json: revision });
+    }
+    if (url.pathname === "/api/knowledge/v2/preview") return route.fulfill({ json: revisions[1] });
+    if (url.pathname === "/api/knowledge/v2/keep" && route.request().method() === "POST") {
+      const kept = { ...revisions[1], state: "completed", review: { ...revisions[1].review, stage: "kept" } };
+      revisions = [revision, kept];
+      progress([kept]);
+      return route.fulfill({ json: kept });
     }
     const data = {
       "/api/bootstrap": { csrf: "test" },
@@ -141,6 +150,9 @@ try {
   await composer.fill("未发送的草稿");
   const update = page.getByRole("button", { name: "更新总览", exact: true });
   await update.click();
+  const limit = page.getByLabel("审稿轮数", { exact: true });
+  assert.equal(await limit.inputValue(), "2");
+  await limit.selectOption("3");
   await composer.fill("梳理章节关系");
   await composer.press("Enter");
   await composer.pressSequentially("TCP");
@@ -181,6 +193,7 @@ try {
   assert.equal(generations.length, 1);
   assert.equal(generations[0].learnerRequest, "梳理章节关系\nTCP");
   assert.equal(generations[0].model, "advanced");
+  assert.equal(generations[0].reviewLimit, 3);
   assert.equal(generations[0].reasoningEffort, "low");
   assert.equal(generations[0].webSearch, false);
   assert.equal(generations[0].presetId, "exam");
@@ -190,11 +203,40 @@ try {
   await page.waitForFunction(() => document.querySelector('.guide-setup [aria-label="模型与连接"]')?.value === "codex::advanced");
   assert.equal(await effort.inputValue(), "low");
   assert.equal(await web.isChecked(), false);
+  assert.equal(await limit.inputValue(), "3");
+  await limit.selectOption("0");
   await composer.fill("先解释基本概念");
   await composer.press("Control+Enter");
   await page.waitForFunction(() => !localStorage.getItem("guide-draft:generate:course"));
   assert.equal(generations.length, 2);
   assert.equal(generations[1].learnerRequest, "先解释基本概念");
+  assert.equal(generations[1].reviewLimit, 0);
+  const draft = {
+    ...revision, id: "v2", state: "building", phase: "reviewing", publication: "draft", baseRevisionId: "v1",
+    review: { stage: "focused", draftKey: "guide", limit: 2, rounds: [{ reasons: ["补充网络分层的定义"], lines: [2] }] },
+    summary: "## 分层与封装\n\n草稿中的正文。 [讲义](source:example)",
+    updatedAt: new Date().toISOString(), createdAt: new Date().toISOString(), analyzedDocumentIds: [doc.id],
+  };
+  const writing = { ...draft, phase: "synthesizing", summary: "", review: undefined, resultVersion: 10 };
+  revisions = [revision, writing];
+  progress([{ ...writing, guideProgress: { completed: 1, indexed: 1, reused: 0, active: [] } }]);
+  await page.locator(".guide-running").waitFor();
+  await page.locator(".guide-chat-toggle").waitFor();
+  revisions = [revision, { ...draft, resultVersion: 11 }];
+  const previewed = page.waitForResponse("**/api/knowledge/v2/preview");
+  progress([{ ...draft, resultVersion: 11, guideProgress: { review: draft.review, completed: 1, indexed: 1, reused: 0, active: [] } }]);
+  await previewed;
+  const running = page.locator(".guide-running");
+  await running.filter({ hasText: "复核修改" }).click();
+  await page.locator(".guide-review-log summary").click();
+  await page.getByText("补充网络分层的定义").waitFor();
+  await page.locator(".guide-rail").getByRole("button", { name: "预览草稿" }).click();
+  await page.locator(".guide-document").getByText(/草稿中的正文/).waitFor();
+  await page.getByRole("button", { name: "返回当前稿" }).click();
+  await page.locator(".guide-head .guide-preview-button").click();
+  await page.getByRole("button", { name: "结束审稿并保留" }).click();
+  await page.getByRole("button", { name: "采用完整草稿" }).waitFor();
+  assert.equal(generations.length, 2);
   await page.getByRole("button", { name: "历史", exact: true }).click();
   const row = page.locator(".library-history-row");
   await row.getByText(doc.name, { exact: true }).waitFor();

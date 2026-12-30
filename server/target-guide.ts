@@ -3,7 +3,8 @@ import { modelPolicy } from "./ai-policy.ts";
 import { statfs } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import type { AISettings, Course, KnowledgeReadSession, KnowledgeRevision, Source } from "../shared/types.ts";
-import { guideStages, TARGET_GUIDE_VERSION, type GuideProgress, type GuideWork, type GuideTask, type GuideCoverage, type GuideQuestion } from "../shared/guide.ts";
+import { applyReview, assessmentEvidence, reviewRequest } from "./guide-review.ts";
+import { defaultReviewLimit, guideStages, TARGET_GUIDE_VERSION, type GuideProgress, type GuideReview, type GuideWork, type GuideTask, type GuideCoverage, type GuideQuestion } from "../shared/guide.ts";
 import { materialPurposes, type MaterialPurpose } from "../shared/materials.ts";
 import type { Store } from "./store.ts";
 import type { KnowledgeEngine, KnowledgeEngineFactory } from "./knowledge-runtime.ts";
@@ -84,6 +85,72 @@ export function selectEvidence(sources: Source[], index: MaterialIndex, task: Gu
   return sources.map(s => ({ ...s, coverage: "full" as const, image: preset.images === "all" || images.has(s.page) }));
 }
 
+function evidenceForDraft(store: Store, revision: KnowledgeRevision, root: KnowledgeReadSession) {
+  const evidence = (revision.tasks || []).map(t => t.cacheKey && store.get<EvidenceCache>("guideEvidenceCache", t.cacheKey));
+  if (evidence.length !== revision.documentIds.length || evidence.some(e => !e))
+    throw Error("草稿的资料记录不完整，请恢复资料后继续。");
+  const reviews = revision.reviewSessionId ? store.get<KnowledgeReadSession>("knowledgeSession", revision.reviewSessionId) : undefined;
+  const supplemental = [...root.turns, ...(reviews?.turns || [])]
+    .filter(t => t.state === "completed" && !t.key.startsWith("plan"))
+    .flatMap(t => t.sources).filter(s => (s.text || s.image) && revision.documentIds.includes(s.documentId));
+  return mergeEvidenceSources([...(evidence as EvidenceCache[]).flatMap(e => e.sources), ...supplemental]);
+}
+
+function finishGuide(store: Store, revision: KnowledgeRevision, root: KnowledgeReadSession, key: string, body: string, sources: Source[]) {
+  const goal = revision.guide!;
+  const saved = root.turns.find(t => t.key === key && t.state === "completed");
+  if (!saved || !body.trim()) throw Error("请等待完整草稿生成。");
+  const issues = guideCitationIssues(body, sources.filter(s => !s.deleted), revision.documentIds);
+  if (issues.length) throw Error(issues.join("；"));
+  const appendix = questionIndex(revision.questions || [], sources);
+  const answer = body.replace(/\n## 考题逐题索引[\s\S]*$/, "") + (appendix ? "\n\n" + appendix : "");
+  for (const context of goal.materials) confirmMaterialPurpose(store, context, answer, sources);
+  root.guide = structuredClone(goal);
+  revision.analyzedDocumentIds = [...revision.documentIds];
+  revision.coverage = revision.documentIds.map(doc => coverageFrom(sources, doc, store.document(doc)!.pages));
+  // A patched draft lives locally. Forking the unedited model turn would resurrect old content.
+  if (saved.answer !== body) root.threadId = undefined;
+  saved.answer = answer;
+  root.analyzedDocumentIds = [...revision.documentIds];
+  root.checkpoint = checkpoint(root, root.threadId ? "fork" : "context",
+    revision.coverage.reduce((n, c) => n + new Set([...c.textPages, ...c.imagePages]).size, 0));
+  store.put("knowledgeSession", root);
+  revision.summary = answer;
+  revision.summaryUpdatedAt = new Date().toISOString();
+  revision.checkpoint = root.checkpoint;
+  revision.frameworkSources = sources;
+  revision.notices = [...new Set([...(root.notices || []), ...(revision.tasks || []).flatMap(t =>
+    store.get<KnowledgeReadSession>("knowledgeSession", t.sessionId!)?.notices || [])])];
+  revision.qualityIssues = [];
+  revision.retries = [];
+  revision.state = "completed";
+  revision.error = undefined;
+  const course = store.get<Course>("course", revision.courseId);
+  if (course && revision.publication !== "draft" && sameSources(course.selectedDocumentIds, revision.documentIds))
+    store.put("course", { ...course, knowledgeRevisionId: revision.id, knowledgeStale: !sameMaterialNotes(goal.materials, materialSnapshots(store, revision.documentIds, revision.courseId)) });
+}
+
+// Also handles drafts from the earlier full-text revision pipeline, before previews were saved.
+export function keepGuideDraft(store: Store, revision: KnowledgeRevision) {
+  if (revision.kind !== "guide" || revision.cacheVersion !== TARGET_GUIDE_VERSION ||
+      revision.phase !== "reviewing" || !revision.courseSessionId || !revision.guide ||
+      !["paused", "failed"].includes(revision.state)) throw Error("请先暂停审稿，再保留草稿。");
+  const root = store.get<KnowledgeReadSession>("knowledgeSession", revision.courseSessionId);
+  const latest = root?.turns.findLast(t => t.state === "completed" && /^guide($|:)/.test(t.key) && t.answer.trim());
+  if (!root || !latest || root.courseId !== revision.courseId) throw Error("尚未保存完整草稿。");
+  const body = revision.review?.draftKey === latest.key && revision.summary ? revision.summary : latest.answer;
+  if (!revision.review) {
+    const session = revision.reviewSessionId && store.get<KnowledgeReadSession>("knowledgeSession", revision.reviewSessionId);
+    const rounds = (session ? session.turns : []).filter(t => t.state === "completed").map(t => ({
+      reasons: parseGuideReview(t.answer), lines: [] as number[],
+    }));
+    revision.review = { limit: rounds.length, rounds, stage: "kept" };
+  }
+  revision.review.stage = "kept";
+  finishGuide(store, revision, root, latest.key, body, evidenceForDraft(store, revision, root));
+  return revision;
+}
+
 export class TargetGuideReader {
   constructor(private store: Store, private factory: KnowledgeEngineFactory, private save: (r: KnowledgeRevision, result?: boolean) => KnowledgeRevision, private indexer = materialIndex, private retryOptions: RetryOptions = {}, private progress?: (p: GuideProgress) => void) {}
   async run(id: string, signal: AbortSignal) {
@@ -95,6 +162,7 @@ export class TargetGuideReader {
     const update = () => {
       if (signal.aborted && revision.state === "building") return;
       if (revision.tasks) revision.analyzedDocumentIds = revision.tasks.filter(t => t.state === "completed").map(t => t.documentId);
+      live.review = revision.phase === "reviewing" ? revision.review : undefined;
       live.completed = revision.analyzedDocumentIds?.length || 0;
       live.reused = revision.reused || 0;
       revision.guideUsage = live.usage;
@@ -111,7 +179,7 @@ export class TargetGuideReader {
         if (disk.bavail * disk.bsize < 128 * 1024 ** 2 + imageBytes) throw new GuideStorageError();
         signal.throwIfAborted();
         const task = revision.tasks?.find(t => t.sessionId === sessionId);
-        const work: GuideWork = { id: sessionId, title: task?.title || (input.key.startsWith("plan") ? "规划阅读顺序" : input.key.startsWith("review") ? "核对讲解与出处" : "撰写课程总览"),
+        const work: GuideWork = { id: sessionId, title: task?.title || (input.key.startsWith("plan") ? "规划阅读顺序" : input.key.startsWith("review") ? (revision.review?.stage === "focused" ? "复核修改段落" : "核对内容与引用") : "撰写课程总览"),
           activity: "waiting", pages: task ? input.sources?.length : undefined, ...input.batch };
         revision.retries = (revision.retries || []).filter(r => r.sessionId !== sessionId || r.key !== input.key);
         live.active.push(work); report();
@@ -141,11 +209,97 @@ export class TargetGuideReader {
         update();
       }, { ...this.retryOptions, maxRetries: revision.settings.execution?.maxRetries === undefined ? this.retryOptions.maxRetries : revision.settings.execution.maxRetries });
     };
+    const reviewDraft = async (root: KnowledgeReadSession, key: string, initial: string) => {
+      const review = revision.review!;
+      if (review.draftKey !== key) {
+        review.draftKey = key;
+        review.rounds = [];
+        revision.summary = initial;
+        revision.summaryUpdatedAt = new Date().toISOString();
+      }
+      const documents = revision.documentIds.map(id => ({ id, name: this.store.document(id)!.name }));
+      const sources = evidenceForDraft(this.store, revision, root);
+      const byId = new Map(sources.map(s => [s.id, s]));
+      const publish = () => {
+        revision.frameworkSources = citedSources(revision.summary, byId);
+        revision.qualityIssues = [...new Set([
+          ...guideCitationIssues(revision.summary, sources, revision.documentIds),
+          ...(review.rounds.at(-1)?.pending || []),
+        ])];
+        update();
+      };
+      revision.phase = "reviewing";
+      live.indexed = revision.documentIds.length;
+      const needsReview = () => review.rounds.length < review.limit &&
+        (!review.rounds.length || !!review.rounds.at(-1)?.lines.length && !review.rounds.at(-1)?.pending?.length);
+      let reviewer: KnowledgeEngine | undefined;
+      const seen = new Set([digest(revision.summary)]);
+      try {
+        while (needsReview()) {
+          signal.throwIfAborted();
+          review.stage = review.rounds.length ? "focused" : "full";
+          if (!revision.reviewSessionId) {
+            const node = createReadingSession(this.store, revision.courseId, revision.documentIds, revision.settings, "课程总览 · 审稿", revision.total);
+            node.level = "course";
+            node.guide = structuredClone(revision.guide);
+            this.store.put("knowledgeSession", node);
+            revision.reviewSessionId = node.id;
+          }
+          publish();
+          const request = reviewRequest(revision.summary, review, documents, revision.questions || [], sources);
+          reviewer ||= this.factory();
+          const turn = await read(reviewer, revision.reviewSessionId, {
+            key: `review:patch-v1:${review.rounds.length + 1}:${digest([key, revision.summary]).slice(0, 16)}`,
+            prompt: request.prompt, sources: request.refs, webSearch: false,
+          });
+          signal.throwIfAborted();
+          for (const s of turn.sources) {
+            if (!s.deleted && (s.text || s.image) && revision.documentIds.includes(s.documentId) && !byId.has(s.id)) {
+              sources.push(s);
+              byId.set(s.id, s);
+            }
+          }
+          const { body, round } = applyReview(revision.summary, turn.answer, request.focus, sources, revision.documentIds);
+          if (body !== revision.summary && seen.has(digest(body))) {
+            review.rounds.push({ lines: [], reasons: [], pending: ["修改会还原到前一稿，请确认需要保留的内容。"] });
+            publish();
+            break;
+          }
+          if (body !== revision.summary) {
+            revisionBudget.revision();
+            seen.add(digest(body));
+            revision.summary = body;
+            revision.summaryUpdatedAt = new Date().toISOString();
+          }
+          review.rounds.push(round);
+          if (!needsReview()) publish();
+        }
+      } finally { await reviewer?.close(); }
+      signal.throwIfAborted();
+      if (!reviewer) publish();
+      if (revision.qualityIssues?.length) {
+        review.stage = "attention";
+        throw new StalledRevision("草稿已保存，请查看待确认的问题。");
+      }
+      review.stage = review.limit ? "done" : "skipped";
+      this.store.transaction(() => {
+        finishGuide(this.store, revision, root, key, revision.summary, sources);
+        update();
+      });
+    };
     try {
       const goal = revision.guide!;
       revision.settings.execution = modelPolicy(this.store, revision.settings.connectionId || "codex", revision.settings.model || "").execution;
       revisionBudget = new ExecutionBudget(revision.settings.execution);
       revision.retries = []; revision.error = undefined;
+      const review: GuideReview = revision.review ||= { limit: defaultReviewLimit, stage: "full", rounds: [] };
+      if (revision.phase === "reviewing" && (review.stage === "full" || review.stage === "focused") &&
+          review.draftKey && revision.summary && revision.courseSessionId) {
+        const root = this.store.get<KnowledgeReadSession>("knowledgeSession", revision.courseSessionId);
+        if (!root) throw Error("请恢复草稿的阅读记录。");
+        await reviewDraft(root, review.draftKey, revision.summary);
+        return;
+      }
       revision.phase = "preparing"; update();
       const sources = documentEvidence(this.store, revision.documentIds);
       const indexes = new Map<string, MaterialIndex>();
@@ -271,7 +425,7 @@ export class TargetGuideReader {
       if (evidence.length !== tasks.length) throw Error("证据摘要不完整，已完成记录仍保留，请继续生成");
       const allSources = [...new Map(evidence.flatMap(e => e.sources).map(s => [s.id, s])).values()];
       revision.questions = mergeQuestions(evidence.flatMap(e => e.questions || []));
-      const assessment = `逐题证据（独立保存，不得压缩改写数字）：${JSON.stringify(revision.questions)}\n程序统计：${JSON.stringify(questionStatistics(revision.questions))}`;
+      const assessment = assessmentEvidence(revision.questions);
       const assessmentSuffix = revision.questions.length ? `:${QUESTION_EVIDENCE_VERSION}:${digest(revision.questions).slice(0, 12)}` : "";
       const guideKey = `guide${assessmentSuffix}`, coveragePrefix = `guide:coverage${assessmentSuffix}:`, repairPrefix = `guide:teaching-repair${assessmentSuffix}`;
       revision.coverage = revision.documentIds.map(doc => coverageFrom(allSources, doc, this.store.document(doc)!.pages));
@@ -290,66 +444,7 @@ export class TargetGuideReader {
       root = this.store.get<KnowledgeReadSession>("knowledgeSession", rootId)!;
       guide = root.turns.filter(t => t.state === "completed" && (t.key === guideKey || t.key.startsWith(coveragePrefix) || t.key === repairPrefix || t.key.startsWith(`${repairPrefix}:`))).at(-1) || guide;
       const map = new Map([...allSources, ...root.turns.flatMap(t => t.sources)].map(s => [s.id, s]));
-      guide.answer = normalizeGuideLinks(guide.answer, map);
-      const missing = (answer: string) => { const ids = new Set(citedSources(answer, map).map(s => s.documentId)); return revision.documentIds.filter(id => !ids.has(id)); };
-      const repairs = new Set<string>();
-      const ensureProgress = (issues: string[]) => {
-        const signature = digest(guide.answer.trim());
-        const feedback = digest([...issues].sort());
-        if (repairs.has(signature) || repairs.has(feedback)) {
-          revision.summary = guide.answer;
-          revision.frameworkSources = [...map.values()];
-          throw new StalledRevision("修订后仍有相同问题，已暂停并保留草稿。请检查资料和引用后继续。");
-        }
-        repairs.add(signature); repairs.add(feedback);
-      };
-      while (missing(guide.answer).length) {
-        ensureProgress(missing(guide.answer));
-        signal.throwIfAborted(); revisionBudget.revision();
-        const attempts = root.turns.filter(t => t.key.startsWith(coveragePrefix));
-        const key = attempts.at(-1)?.state !== "completed" && attempts.length ? attempts.at(-1)!.key : `${coveragePrefix}${attempts.length + 1}`;
-        guide = await read(master, rootId, { key, batch: { stage: "revision" }, prompt: `上一版缺少这些资料的有效来源，请补读后重新输出完整导读：${JSON.stringify(missing(guide.answer))}`, sources: references, webSearch: revision.settings.webSearch !== false });
-        root = this.store.get<KnowledgeReadSession>("knowledgeSession", rootId)!;
-        root.turns.flatMap(t => t.sources).forEach(s => map.set(s.id, s));
-        guide.answer = normalizeGuideLinks(guide.answer, map);
-      }
-      revision.phase = "reviewing"; update();
-      if (!revision.reviewSessionId) {
-        const reviewer = createReadingSession(this.store, revision.courseId, revision.documentIds, revision.settings, "课程总览 · 教学审稿", revision.total);
-        reviewer.level = "course"; reviewer.guide = structuredClone(goal); this.store.put("knowledgeSession", reviewer);
-        revision.reviewSessionId = reviewer.id; update();
-      }
-      const reviewEngine = this.factory();
-      const remainingIssues = revision.summary === guide.answer && revision.qualityIssues?.length ? [...revision.qualityIssues] : undefined;
-      try {
-        for (let attempt = 0; ; attempt++) {
-          const issues = attempt === 0 && remainingIssues ? remainingIssues : parseGuideReview((await read(reviewEngine, revision.reviewSessionId, { key: `review${assessmentSuffix}:${digest(guide.answer).slice(0, 12)}`, prompt: `${guideStages.review}\n${assessment}\n资料清单：${JSON.stringify(manifest.map(m => ({ id: m.id, name: m.name })))}\n草稿：\n${guide.answer}`, sources: references.map(s => ({ ...s, image: false })) })).answer);
-          revision.qualityIssues = [...new Set([...guideCitationIssues(guide.answer, [...map.values()], revision.documentIds), ...issues])]; update();
-          if (!revision.qualityIssues.length) break;
-          {
-            ensureProgress(revision.qualityIssues);
-            revisionBudget.revision();
-            guide = await read(master, rootId, { batch: { stage: "revision" }, key: `${repairPrefix}:${digest([guide.answer, revision.qualityIssues]).slice(0, 12)}:${root.turns.length}`, prompt: `只对当前草稿做必要的局部修订，修复下面的具体问题。保留其余章节、已经解释过的术语、题目条件、分值和来源，不重新组织全文，不删减已正确的教学内容。输出修订后的完整总览。\n待修订问题：${JSON.stringify(revision.qualityIssues)}\n当前草稿：\n${guide.answer}`, sources: references, webSearch: false });
-            root = this.store.get<KnowledgeReadSession>("knowledgeSession", rootId)!;
-            root.turns.flatMap(t => t.sources).forEach(s => map.set(s.id, s));
-          }
-        }
-      } finally { await reviewEngine.close(); }
-      if (revision.qualityIssues?.length) { revision.summary = guide.answer; throw Error(`总览草稿仍需修订：${revision.qualityIssues.join("；")}`); }
-      const finalSources = mergeEvidenceSources([...allSources, ...root.turns.filter(t => !t.key.startsWith("plan")).flatMap(t => t.sources).filter(s => s.text || s.image)]);
-      guide.answer = guide.answer.replace(/\n## 考题逐题索引[\s\S]*$/, "") + (revision.questions.length ? `\n\n${questionIndex(revision.questions, finalSources)}` : "");
-      for (const context of goal.materials) confirmMaterialPurpose(this.store, context, guide.answer, finalSources);
-      root.guide = structuredClone(goal); revision.analyzedDocumentIds = [...revision.documentIds];
-      revision.coverage = revision.documentIds.map(doc => coverageFrom(finalSources, doc, this.store.document(doc)!.pages));
-      const savedGuide = root.turns.find(t => t.key === guide.key); if (savedGuide) savedGuide.answer = guide.answer;
-      root.analyzedDocumentIds = [...revision.documentIds]; root.checkpoint = checkpoint(root, root.threadId ? "fork" : "context", revision.coverage.reduce((n, c) => n + new Set([...c.textPages, ...c.imagePages]).size, 0)); this.store.put("knowledgeSession", root);
-      revision.summary = guide.answer; revision.summaryUpdatedAt = new Date().toISOString(); revision.checkpoint = root.checkpoint;
-      revision.frameworkSources = finalSources.map(s => ({ ...s, text: s.text }));
-      revision.notices = [...new Set([...(root.notices || []), ...tasks.flatMap(t => this.store.get<KnowledgeReadSession>("knowledgeSession", t.sessionId!)?.notices || [])])];
-      revision.state = "completed"; revision.error = undefined;
-      const course = this.store.get<Course>("course", revision.courseId);
-      if (course && revision.publication !== "draft" && sameSources(course.selectedDocumentIds, revision.documentIds)) this.store.put("course", { ...course, knowledgeRevisionId: id, knowledgeStale: !sameMaterialNotes(goal.materials, materialSnapshots(this.store, revision.documentIds, revision.courseId)) });
-      update();
+      await reviewDraft(root, guide.key, normalizeGuideLinks(guide.answer, map));
     } catch (error) {
       const storage = error instanceof GuideStorageError || /ENOSPC|SQLITE_FULL/.test(String(error));
       revision.state = signal.aborted || storage || error instanceof StalledRevision || error instanceof AILimitReached ? "paused" : "failed";

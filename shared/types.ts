@@ -275,6 +275,7 @@ export interface KnowledgeRevision {
   publication?: "draft" | "adopted";
   questions?: import("./guide.ts").GuideQuestion[];
   reviewSessionId?: string;
+  review?: import("./guide.ts").GuideReview;
   qualityIssues?: string[];
   retries?: (import("./ai-errors.ts").AIRetryStatus & { sessionId: string; key: string; title: string })[];
   guide?: import("./guide.ts").GuideSnapshot;

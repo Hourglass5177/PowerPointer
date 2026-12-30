@@ -1,3 +1,4 @@
+import { maxReviewLimit } from "../shared/guide.ts";
 import { conversationHistory } from "./history.ts";
 import { guideForView } from "../shared/guide-view.ts";
 import type { Express } from "express";
@@ -315,6 +316,9 @@ export function powerRoutes(
       const revisionId = input.revisionId || course.knowledgeRevisionId;
       const revision = revisionId ? knowledge.get(revisionId) : undefined;
       if (revision && revision.courseId !== course.id) throw Error("总览不属于当前课程");
+      if (revision?.review?.draftKey && revision.state !== "completed") {
+        res.status(409).json({ error: "请先结束审稿并保留草稿，再基于这份总览提问。" }); return;
+      }
       if (!revision?.summary) { res.status(409).json({ error: "发送第一条消息后会自动建立会话，请刷新页面后发送。" }); return; }
       res.json(createGuideConversation(store, course, revision, input.branch)); notify(); return;
     }
@@ -348,13 +352,18 @@ export function powerRoutes(
   app.get("/api/courses/:id/knowledge", (req, res) =>
     res.json(req.query.view==="guide" ? knowledge.list(req.params.id).map(guideForView) : knowledge.list(req.params.id)),
   );
+  app.get("/api/knowledge/:id/preview", (req, res) => {
+    const revision = knowledge.get(req.params.id);
+    if (revision.kind !== "guide") throw Error("该记录不是课程总览。");
+    res.json(guideForView(revision));
+  });
   app.get("/api/knowledge/sessions/:id", (req, res) => {
     const session = store.get("knowledgeSession", id.parse(req.params.id));
     if (!session) { res.status(404).json({ error: "阅读会话不存在" }); return; }
     res.json(session);
   });
   app.post("/api/courses/:id/knowledge", async (req, res) => {
-    const body = aiSettingsSchema.extend({ presetId: z.string().optional(), kind: z.enum(["guide", "legacy"]).default("guide"), documentIds: z.array(documentId).min(1).optional(), overviewOnly: z.boolean().optional(), force: z.boolean().optional(), learnerRequest: z.string().optional(), conversationId: id.optional(), requestId: id.optional() }).parse(req.body || {});
+    const body = aiSettingsSchema.extend({ reviewLimit: z.number().int().min(0).max(maxReviewLimit).optional(), presetId: z.string().optional(), kind: z.enum(["guide", "legacy"]).default("guide"), documentIds: z.array(documentId).min(1).optional(), overviewOnly: z.boolean().optional(), force: z.boolean().optional(), learnerRequest: z.string().optional(), conversationId: id.optional(), requestId: id.optional() }).parse(req.body || {});
     const preset = body.kind === "guide" ? guidePreset(store, body.presetId) : undefined;
     const input = { ...preset?.settings, ...aiSettingsSchema.parse(body), ...(preset ? { textOnly: preset.images === "text" } : {}) };
     const settings = services.resolveSettings ? await services.resolveSettings(input, !input.textOnly) : input;
@@ -428,6 +437,9 @@ export function powerRoutes(
       signal: controller.signal,
     }));
   });
+  app.post("/api/knowledge/:id/keep", async (req, res) =>
+    res.json(guideForView(await knowledge.finishReview(req.params.id))),
+  );
   app.post("/api/knowledge/:id/cancel", (req, res) =>
     res.json(knowledge.cancel(req.params.id)),
   );

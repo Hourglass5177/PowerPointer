@@ -188,7 +188,7 @@ export function useGuideChat(r: Reader, o: Overview, readConversation: boolean) 
       if (!r.requireAI() || (!generateMode && (!question || active))) return;
       const requestKey = (target: string) => JSON.stringify([
         target, draft, style, o.settings, o.selected,
-        generateMode && [o.preset.id, o.preset.updatedAt],
+        generateMode && [o.preset.id, o.preset.updatedAt, o.reviewLimit],
       ]);
       const key = requestKey(draftKey);
       if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() };

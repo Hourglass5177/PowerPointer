@@ -4,7 +4,7 @@ import type { ReadingWindows } from "./useReadingWindows.ts";
 import type { AISettings, Course, KnowledgeReadSession, KnowledgeRevision } from "../shared/types.ts";
 import { api } from "./api.ts";
 import { defaultEffort, modelEfforts, selectedModel } from "../shared/ai.ts";
-import { defaultGuidePresets, type GuidePreset } from "../shared/guide.ts";
+import { defaultGuidePresets, defaultReviewLimit, maxReviewLimit, type GuidePreset } from "../shared/guide.ts";
 
 export function useOverview(r: Reader, windows: ReadingWindows) {
   const course = r.course, courseId = course?.id, enabled = r.workspaceView === "overview";
@@ -15,6 +15,14 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
   const [pendingCourse, setPendingCourse] = useState<string>();
   const pending = useRef<string | undefined>(undefined);
   const busy = !!courseId && pendingCourse === courseId;
+  const [reviewLimit, setLimit] = useState(() => {
+    const value = Number(localStorage.getItem("overview-review-limit") ?? defaultReviewLimit);
+    return Number.isInteger(value) && value >= 0 && value <= maxReviewLimit ? value : defaultReviewLimit;
+  });
+  const changeReviewLimit = (value: number) => {
+    setLimit(value);
+    localStorage.setItem("overview-review-limit", String(value));
+  };
   const [choice, setChoice] = useState<AISettings>(() => ({ ...windows.settings, webSearch: localStorage.getItem("overview-web") !== "false" }));
   const [presets, setPresets] = useState<GuidePreset[]>(defaultGuidePresets), [presetId, setPresetId] = useState(() => localStorage.getItem("overview-preset") || "mastery");
   const preset = presets.find(p => p.id === presetId) || presets[0];
@@ -70,6 +78,7 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
   useEffect(() => {
     setError(""); setHistory(false); setSelectedHistory(""); setDetails(false); setRecordId(""); setRecord(undefined);
   }, [courseId]);
+  const statusKey = windows.knowledgeProgress.filter(p => p.courseId === courseId).map(p => p.id + ":" + p.state).join();
   useEffect(() => {
     if (!enabled || !courseId) { setLoading(false); return; }
     let disposed = false;
@@ -79,7 +88,7 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
       .catch(e => { if (!disposed) setError(e.message); })
       .finally(() => { if (!disposed) setLoading(false); });
     return () => { disposed = true; };
-  }, [enabled, courseId, windows.knowledgeProgress.filter(p=>p.courseId===courseId).map(p=>p.id+":"+p.state).join(),course?.knowledgeRevisionId]);
+  }, [enabled, courseId, statusKey, course?.knowledgeRevisionId]);
   const latest = [...revisions].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
   const running = revisions.find(k => k.state === "building");
   const building = !!running || windows.knowledgeProgress.some(p => p.courseId === courseId && p.state === "building");
@@ -90,6 +99,23 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
   const status=windows.knowledgeProgress.find(p=>p.id===(running||latest)?.id);
   const task = running && status?.phase ? {...running,phase:status.phase as KnowledgeRevision["phase"]} : running||latest;
   const progress = status?.guideProgress;
+  const round = progress?.review?.rounds.length;
+  // Fetch one revised draft only at publication boundaries, never on streaming deltas.
+  const previewId = running?.id && progress?.review?.draftKey &&
+    (!running.summary || (running.review?.rounds.length || 0) < (round || 0)) ? running.id : undefined;
+  useEffect(() => {
+    if (!enabled || !previewId) return;
+    let stale = false;
+    api<KnowledgeRevision>(`/knowledge/${previewId}/preview`).then(next => {
+      if (stale || next.courseId !== courseId) return;
+      setSaved(prior => prior.courseId !== courseId ? prior : {
+        courseId,
+        revisions: prior.revisions.map(v => v.id === next.id && v.state === "building" &&
+          (next.resultVersion || 0) >= (v.resultVersion || 0) ? next : v),
+      });
+    }).catch(e => { if (!stale) setError(e.message); });
+    return () => { stale = true; };
+  }, [enabled, courseId, previewId, round]);
   const recordRevision = history ? viewed : task || current;
   const sessionOptions = [
     ...(recordRevision?.courseSessionId ? [{ id: recordRevision.courseSessionId, title: "课程会话" }] : []),
@@ -139,17 +165,18 @@ export function useOverview(r: Reader, windows: ReadingWindows) {
   const start = (force = false, learnerRequest = "", conversationId?: string, requestId: string = crypto.randomUUID()) => {
     if (!readyToGenerate || !r.requireAI()) return;
     setHistory(false);
-    return perform(() => api<KnowledgeRevision>(`/courses/${courseId}/knowledge`, { method: "POST", body: JSON.stringify({ ...settings, presetId: preset.id, kind: "guide", force, learnerRequest, conversationId, requestId }) }));
+    return perform(() => api<KnowledgeRevision>(`/courses/${courseId}/knowledge`, { method: "POST", body: JSON.stringify({ ...settings, reviewLimit, presetId: preset.id, kind: "guide", force, learnerRequest, conversationId, requestId }) }));
   };
   const adopt = (revision: KnowledgeRevision, section?:string) => perform(async () => {
     const saved = await api<KnowledgeRevision>(`/knowledge/${revision.id}/adopt`, { method: "POST", body: JSON.stringify({ expectedRevisionId: course?.knowledgeRevisionId, section, restore:revision.publication==="adopted" }) });
     r.setCourses(items => items.map(c => c.id === courseId ? { ...c, knowledgeRevisionId: saved.id, knowledgeStale: false } : c));
     return saved;
   });
+  const keep = () => task && perform(() => api<KnowledgeRevision>(`/knowledge/${task.id}/keep`, { method: "POST" }));
   const stop = () => { if (running) void perform(() => api(`/knowledge/${running.id}/cancel`, { method: "POST" })); };
   const resume = () => { if (task && r.requireAI()) void perform(() => api(`/knowledge/${task.id}/resume`, { method: "POST", body: JSON.stringify({ retryFailed: true }) })); };
   const stale = !!current && (!!course?.knowledgeStale || current.documentIds.length !== selected.length || current.documentIds.some(id => !selected.includes(id)) || current.guide?.preset.id !== preset.id || current.guide?.preset.updatedAt !== preset.updatedAt);
   const elapsed = running ? (running.elapsedMs || 0) + Math.max(0, now - new Date(running.updatedAt || running.createdAt).getTime()) : task?.elapsedMs || 0;
-  return { course, revisions, loading, busy, error, settings, changeSettings, presets, preset, choosePreset, history, setHistory, selectedHistory, setSelectedHistory, details, setDetails, record, recordLoading, recordError, setRecordId, activeRecordId, recordRevision, sessionOptions, documents, selected, pages, select, current, viewed, task, progress, building, model, readyToGenerate, stale, elapsed, start, stop, resume, adopt, resultVersion };
+  return { course, revisions, loading, busy, error, settings, reviewLimit, changeReviewLimit, keep, changeSettings, presets, preset, choosePreset, history, setHistory, selectedHistory, setSelectedHistory, details, setDetails, record, recordLoading, recordError, setRecordId, activeRecordId, recordRevision, sessionOptions, documents, selected, pages, select, current, viewed, task, progress, building, model, readyToGenerate, stale, elapsed, start, stop, resume, adopt, resultVersion };
 }
 export type Overview = ReturnType<typeof useOverview>;

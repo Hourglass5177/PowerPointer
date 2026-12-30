@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, memo, type RefObject } fr
 import type { Reader } from "./useReader.ts";
 import type { Overview } from "./useOverview.ts";
 import type { GuideChat } from "./useGuideChat.ts";
+import { maxReviewLimit } from "../shared/guide.ts";
 import { guideStyles, type GuideStyle } from "../shared/guide-view.ts";
 import { effortLabel, modelEfforts } from "../shared/ai.ts";
 import { aiErrorMessage } from "../shared/ai-errors.ts";
@@ -202,6 +203,28 @@ export function GuideInput({
         }}
       />
       <GuideModelControls r={r} o={o} />
+      {gen && (
+        <div className="guide-review-setting">
+          <label>
+            审稿上限
+            <select
+              aria-label="审稿轮数"
+              aria-describedby="guide-review-help"
+              value={o.reviewLimit}
+              onChange={(e) => o.changeReviewLimit(Number(e.target.value))}
+            >
+              {Array.from({ length: maxReviewLimit + 1 }, (_, n) => (
+                <option key={n} value={n}>{n ? `${n} 轮` : "关闭"}</option>
+              ))}
+            </select>
+          </label>
+          <span id="guide-review-help">
+            {o.reviewLimit === 0 ? "生成后仅在本地检查引用。"
+              : o.reviewLimit === 1 ? "通读全文，直接修正有问题的段落。"
+              : "首轮通读，后续只复核改动。通过即结束。"}
+          </span>
+        </div>
+      )}
       <div className="guide-actions">
         {gen && <span>Ctrl + Enter 生成</span>}
         {!gen && (
