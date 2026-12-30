@@ -27,13 +27,16 @@ function Origin({ origin }: { origin?: StudyOrigin }) {
   if (!origin) return null;
   return (
     <small className="study-origin" title={origin.title}>
-      {origin.mode === "fork" ? "接续对话" : "参考近期问答"} · {origin.title}
+      {origin.mode === "fork" ? "接续对话" : "按页参考对话"} · {origin.title}
     </small>
   );
 }
 
 function Progress({ p }: { p: StudyProgress }) {
   const [now, tick] = useState(Date.now);
+  const live = p.live;
+  const totalTokens = (p.tokens || 0) + (live?.tokens || 0);
+  const starting = p.state === "working" && p.completed === 0;
   useEffect(() => {
     if (!p.started) return;
     const timer = setInterval(() => tick(Date.now()), 1000);
@@ -46,12 +49,33 @@ function Progress({ p }: { p: StudyProgress }) {
         <small>{clock(p.elapsed + Math.max(0, p.started ? now - p.started : 0))}</small>
       </div>
       <Origin origin={p.origin} />
-      <progress max={p.total} value={p.completed} aria-label="已整理页数" />
+      {live?.sentAt && (
+        <div className="study-stream">
+          <div>
+            本批已提交 {live.pages.length} 页{!!live.images?.length && " · " + live.images.length + " 张原图"}
+            {live.characters ? " · 已写 " + live.characters.toLocaleString() + " 字" : " · 等待正文"}
+          </div>
+          {live.heading && (
+            <div className="study-drafting">
+              草稿 · 第 {live.drafted} 节　{live.heading}
+            </div>
+          )}
+          {!!live.tokens && (
+            <small>
+              本批 {live.tokens.toLocaleString()} Token
+              {live.cached ? " · 其中缓存 " + live.cached.toLocaleString() : ""}
+            </small>
+          )}
+        </div>
+      )}
+      <progress max={p.total} value={starting ? undefined : p.completed} aria-label="已整理页数" />
       <div className="study-row">
         <small>
-          已整理 {p.completed}/{p.total} 页 · {p.sections} 节
+          {starting
+            ? "共 " + p.total + " 页 · 首批整理中"
+            : "已整理 " + p.completed + "/" + p.total + " 页 · " + p.sections + " 节"}
         </small>
-        {p.tokens !== undefined && <small>{p.tokens.toLocaleString()} Token</small>}
+        {totalTokens > 0 && <small>累计 {totalTokens.toLocaleString()} Token</small>}
       </div>
       {!!p.missing.length && <p>第 {pageRanges(p.missing)} 页待核对，继续整理时只补读缺页。</p>}
     </div>

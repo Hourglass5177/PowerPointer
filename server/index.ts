@@ -44,6 +44,7 @@ import { MindMapService } from "./mind-maps.ts";
 import { knowledgeText } from "./learning-context.ts";
 import { Lifecycle } from "./lifecycle.ts";
 import { StudyTasks, type StudyInput } from "./study-tasks.ts";
+import type { StudyLive } from "../shared/study-notes.ts";
 import { studyRoutes } from "./study-routes.ts";
 import { powerRoutes, selectionSchema, aiSettingsSchema } from "./power-routes.ts";
 import { citedSources, portableAnswer, sourceMap } from "../shared/chat.ts";
@@ -308,6 +309,7 @@ async function generateLearningContent(
     images?: number[];
     requestId?: string;
     activity?: (label: string) => void;
+    update?: (details: Partial<StudyLive> & { text?:string }) => void;
     usage?: (tokens: number) => void;
     settings: AISettings;
     signal: AbortSignal;
@@ -331,7 +333,6 @@ async function generateLearningContent(
       const codex = resolved.connection.protocol === "codex";
       const tools = codex ? selected.capabilities?.tools !== false : selected.capabilities?.tools === true;
       const onDemand = study && tools && !study.batch.supply;
-      const pages = onDemand ? [] : attached;
       // Ordinary chat expects inline source: links. Notes use checked per-section page numbers.
       if (taskKind === "notes") {
         resolved.settings.assistantSnapshot = {
@@ -354,14 +355,16 @@ async function generateLearningContent(
       const opened = study && await study.session.open(
         broker => runtime.worker(resolved.connection, options, resolved.settings, broker),
         model, codex, tools, input.signal,
+        study.batch.slices.map(s => s.page),
       );
       worker = opened?.worker || runtime.worker(resolved.connection, options, resolved.settings);
+      const pages = onDemand && study ? study.session.attachments(attached) : attached;
       const reader = onDemand && study ? study.session.prepare(
         study.batch, study.texts, !input.settings.textOnly, async page => {
           mustDoc(input.documentId!);
           const data = await render(pdfPath(input.documentId!), page, 0, undefined, 1600);
           return "data:image/png;base64," + data.toString("base64");
-        }, label => input.activity?.(label),
+        }, label => input.activity?.(label), pages,
       ) : undefined;
       if (input.documentId) for (const [i,page] of pages.entries()) {
         input.signal.throwIfAborted();
@@ -397,9 +400,21 @@ async function generateLearningContent(
         `${input.settings.assistantSnapshot?.prompt || ""}\n${input.settings.assistantSnapshot?.style || ""}\n${prompt}`,
         images,
         e => {
-          if (e.tokenUsage) usage = e.tokenUsage;
+          if (e.tokenUsage) {
+            usage = e.tokenUsage;
+            input.update?.({ tokens: usage.total, cached: e.tokenUsage.cachedInput });
+          }
+          if (e.turnId || (e.phase === "thinking" && !codex)) {
+            input.update?.({ sentAt: Date.now(), images: pages });
+            input.activity?.("已提交课件");
+          }
+          if (e.activity?.state === "completed" && reader) input.update?.({ images: reader.suppliedImages() });
+          if (e.phase === "compressing") input.activity?.("整理上下文");
           if(e.phase==="thinking") input.activity?.("分析课件");
-          if(e.text) input.activity?.("撰写笔记");
+          if(e.text) {
+            input.activity?.("撰写笔记");
+            input.update?.({text:e.text});
+          }
         },
         input.signal,
         { ...options, portableHistory: opened && "portableHistory" in opened ? opened.portableHistory : undefined },
@@ -424,8 +439,9 @@ async function generateLearningContent(
 }
 const notifyStudy=(key:string)=>events.emit("study:"+key);
 const study=new StudyTasks(store,notifyStudy,input=>generateLearningContent(input,"notes"),async input=>{
-  const {settings,model}=await aiConfig.resolve(input);
-  return {...settings,textOnly:model.capabilities?.vision!==true,agentTools:false,webSearch:false};
+  const {settings,model,connection}=await aiConfig.resolve(input);
+  const tools = connection.protocol === "codex" ? model.capabilities?.tools !== false : model.capabilities?.tools === true;
+  return {...settings,textOnly:model.capabilities?.vision!==true,agentTools:tools,webSearch:false};
 });
 studyRoutes(app,study,notifyStudy);
 app.delete("/api/documents/:id",(req,res,next)=>{

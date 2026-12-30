@@ -27,6 +27,7 @@ export interface Proposal {
   conflict: boolean;
 }
 export interface StudyProgress {
+  live?: StudyLive;
   origin?: StudyOrigin;
   id: string;
   state: "working" | "paused" | "failed" | "review" | "partial";
@@ -39,6 +40,16 @@ export interface StudyProgress {
   tokens?: number;
   missing: number[];
   updating: boolean;
+}
+export interface StudyLive {
+  pages: number[];
+  images?: number[];
+  characters?: number;
+  heading?: string;
+  drafted?: number;
+  tokens?: number;
+  cached?: number;
+  sentAt?: number;
 }
 export interface StudyView {
   origin?: StudyOrigin;

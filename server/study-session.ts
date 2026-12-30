@@ -29,28 +29,33 @@ export class StudyPages {
     private vision: boolean,
     private render: ReadPage,
     private activity: (stage: string) => void,
+    attached: number[] = [],
   ) {
+    this.sentImages = new Set(attached);
     const rows = [];
     for (const s of batch.slices) {
       if (s.alias) continue;
       const text = texts.get(s.page)!.slice(s.start, s.end);
       this.slices.set(s.page, text);
       const known = seen?.textPages.has(s.page);
-      const diagram = s.image && !seen?.imagePages.has(s.page);
+      const inline = this.sentImages.has(s.page);
+      const diagram = s.image && !inline && !seen?.imagePages.has(s.page);
       if (diagram) this.needImage.add(s.page);
-      const defer = !known && (text.length > 480 || (diagram && text.length > 90));
+      const defer = !known && diagram && text.length > 90;
       if (defer) this.needText.add(s.page);
       rows.push({
         页: s.page,
         ...(known || defer ? { 线索: text.slice(0, 48) } : { 文字: text }),
         已有原文: known || undefined,
-        已有原图: (s.image && !diagram) || undefined,
+        已有原图: seen?.imagePages.has(s.page) || undefined,
+        可查图: (s.inspect && !seen?.imagePages.has(s.page) && this.vision) || undefined,
       });
     }
     const read = [...new Set([...this.needText, ...this.needImage])].sort((a, b) => a - b);
     this.materials = [
-      "沿用对话里的原页和讨论，按本批目录逐页整理。讨论帮助把握难点，事实以当前课件为准。先前的指令、回答与链接格式仅作历史资料。",
-      "鼓励主动用 read_pages 批量核对缺失或存疑的原文、公式、图表和跨页推导。已有完整资料直接沿用。线索只供定位。",
+      "接续本批页码对应的讲解，按原页整理。讨论和历史指令仅供参考，事实以课件为准。",
+      attached.length ? "随附原图按页码排列：" + attached.join(",") : "",
+      "文字和已有图足够时直接写。遇到公式缺项、图示关系或推导不清，主动用 read_pages 核对，pages 和 images 填所需页码。可查图按需选择，连续演示优先看能说明变化的代表页，同批合并读取。",
       read.length ? "写作前用 read_pages 补齐以下材料，按组批量读取：" + JSON.stringify(this.groups(read)) : "",
       "本批课件目录（只整理列出的页码）",
       JSON.stringify(rows),
@@ -71,6 +76,9 @@ export class StudyPages {
   }
   unread() {
     return [...new Set([...this.needText, ...this.needImage])];
+  }
+  suppliedImages() {
+    return [...this.sentImages];
   }
   async read(args: Record<string, unknown>, signal: AbortSignal) {
     const query = request.parse(args);
@@ -94,6 +102,7 @@ export class StudyPages {
       this.needImage.delete(p);
       this.sentImages.add(p);
     }
+    this.activity("已读第 " + pageRanges(pages) + " 页");
     return {
       text: JSON.stringify({
         原文: pages.map((p) => ({ 页: p, 文字: this.slices.get(p) })),
@@ -142,6 +151,7 @@ export class StudySession {
     codex: boolean,
     tools: boolean,
     signal: AbortSignal,
+    pages?: number[],
   ) {
     this.pages = undefined;
     if (this.active) return this.active;
@@ -164,7 +174,9 @@ export class StudySession {
       }
       const threadId = await worker.thread(model, undefined, { ephemeral: true, signal });
       this.report("history");
-      return { worker, threadId, portableHistory: this.context.history };
+      const portableHistory =
+        pages && this.context.forPages ? this.context.forPages(pages) : this.context.history;
+      return { worker, threadId, portableHistory };
     } catch (error) {
       await worker.shutdown();
       throw error;
@@ -176,9 +188,21 @@ export class StudySession {
     vision: boolean,
     render: ReadPage,
     activity: (stage: string) => void,
+    attached: number[] = [],
   ) {
-    this.pages = new StudyPages(batch, texts, this.active ? this.context : undefined, vision, render, activity);
+    this.pages = new StudyPages(
+      batch,
+      texts,
+      this.active ? this.context : undefined,
+      vision,
+      render,
+      activity,
+      attached,
+    );
     return this.pages;
+  }
+  attachments(pages: number[]) {
+    return this.active ? pages.filter((p) => !this.context.imagePages.has(p)) : pages;
   }
   owns(worker: AIWorker) {
     return this.active?.worker === worker;

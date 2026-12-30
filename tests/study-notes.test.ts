@@ -192,9 +192,80 @@ test("one ephemeral child serves consecutive batches without touching the parent
   assert.equal(closed, 1);
 });
 
-test("unavailable branch falls back once before inference and includes only bounded recent Q&A", async (t) => {
+test("long chats and cross-deck material use only matching discussion without a parent fork", (t) => {
   const { store } = fixture(t);
   for (let i = 1; i <= 12; i++) chat(store, "selected", i);
+  const long = studyContext(store, scope, studySource(store, scope)!, { connectionId: "codex" }, new Map())!;
+  assert.equal(long.fork, undefined);
+  assert.equal(long.history.length, 16);
+  chat(store, "course", 13);
+  const item = store.turn("a13")!;
+  item.snapshot.sources[0].documentId = "other";
+  item.answer =
+    "# 第1章\n## 通信（第1～3页）\n信源\n## 时延（第4–6页）\n### 发送时延\nL/R\n## 其他（第7页）\n未选";
+  store.put("turn", item);
+  const ctx = studyContext(
+    store,
+    scope,
+    studySource(store, scope, "course")!,
+    { connectionId: "codex" },
+    new Map(),
+  )!;
+  assert.equal(ctx.fork, undefined);
+  const relevant = ctx.forPages!([5]).at(-1)!.text;
+  assert.match(relevant, /L\/R/);
+  assert.doesNotMatch(relevant, /未选|信源/);
+  assert.deepEqual(ctx.forPages!([8]), []);
+});
+
+test("resuming an old image-heavy job keeps finished pages, rebatches new material and streams only live counters", async (t) => {
+  const { store, tasks, reply, pages, inputs } = fixture(t, 15);
+  chat(store, "selected", 1);
+  const anchor = studySource(store, scope)!;
+  const batches = pages.map((p) => {
+    const text = p.page === 12 ? "示意图" : "概念".repeat(65) + p.page;
+    store.page(scope.documentId, p.page, text);
+    Object.assign(p, { images: 2, drawings: 31, characters: text.length, heading: text, visual: true });
+    return {
+      slices: [{ page: p.page, start: 0, end: text.length, image: true }],
+      result: p.page === 1 ? [{ title: "开头", pages: [1], text: "原稿" }] : undefined,
+    };
+  });
+  store.put("studyJob", {
+    id: studyKey(scope),
+    ...options,
+    scope,
+    anchor,
+    batches,
+    settings: { connectionId: "codex", agentTools: true, reasoningEffort: "xhigh" },
+    pages: pages.map((p) => p.page),
+    progress: { id: "job", total: 15, completed: 1, elapsed: 2000, missing: [], sections: 1, state: "paused" },
+  });
+  reply(async (input) => {
+    assert.deepEqual(input.images, [12]);
+    assert.equal(input.settings.reasoningEffort, "xhigh");
+    assert.equal(input.study!.batch.slices[0].page, 2);
+    input.update({ text: "## 后续 [2,3]\n正文", sentAt: Date.now(), images: [12], tokens: 300 });
+    const view = tasks.view(scope);
+    assert.equal(view.progress?.live?.heading, "后续");
+    assert.equal(view.progress?.live?.tokens, 300);
+    assert.equal(view.progress?.completed, 1);
+    assert.equal(view.preview[0].text, "原稿");
+    assert.doesNotMatch(JSON.stringify(store.all("studyJob")), /后续/);
+    return { text: "## 后续 [2-15]\n完成" };
+  });
+  tasks.action(scope, "job", "continue");
+  await turn();
+  assert.equal(inputs.length, 1);
+  assert.deepEqual(
+    tasks.view(scope).parts.map((p) => p.text),
+    ["原稿", "完成"],
+  );
+});
+
+test("unavailable branch falls back once before inference and includes only bounded recent Q&A", async (t) => {
+  const { store } = fixture(t);
+  chat(store, "selected", 12);
   const context = studyContext(store, scope, studySource(store, scope)!, { connectionId: "codex" }, new Map())!;
   const session = new StudySession(context, (mode) => assert.equal(mode, "history"));
   let forks = 0;

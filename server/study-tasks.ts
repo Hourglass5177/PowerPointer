@@ -7,6 +7,7 @@ import {
   type StudyScope,
   type StudyView,
   type StudyProgress,
+  type StudyLive,
 } from "../shared/study-notes.ts";
 import type { Store } from "./store.ts";
 import { materialIndex, type IndexedPage } from "./material-index.ts";
@@ -33,6 +34,7 @@ export type StudyOptions = {
   independent?: boolean;
 };
 interface Job extends StudyOptions {
+  planned?: boolean;
   anchor?: StudyAnchor;
   id: string;
   scope: StudyScope;
@@ -56,6 +58,7 @@ type Runner = (input: {
   signal: AbortSignal;
   requestId: string;
   activity: (label: string) => void;
+  update: (details: Partial<StudyLive> & { text?: string }) => void;
   usage: (total: number) => void;
 }) => Promise<{ text: string; unread?: number[] }>;
 export type PickChange = { id: string; version: string; choice: "merge" | "replace" };
@@ -65,7 +68,7 @@ const elapsed = (p: StudyProgress) => p.elapsed + (p.started ? Date.now() - p.st
 
 export class StudyTasks {
   readonly books: StudyBooks;
-  private running = new Map<string, { job: Job; controller: AbortController }>();
+  private running = new Map<string, { job: Job; controller: AbortController; live?: StudyLive }>();
   private closed = false;
   constructor(
     private store: Store,
@@ -123,7 +126,7 @@ export class StudyTasks {
       settings: job?.settings || book?.settings,
       tokens: book?.tokens,
       elapsed: book?.elapsed,
-      progress: job?.progress,
+      progress: job && { ...job.progress, live: this.running.get(id)?.live },
       proposals: book && job?.progress.state === "review" ? this.proposals(job, book) : [],
       preview: job && !job.sections.length ? this.contents(job) : [],
     };
@@ -222,9 +225,10 @@ export class StudyTasks {
         show("检查图表 · " + page + "/" + doc.pages + " 页");
     });
     signal.throwIfAborted();
-    const details = new Map<number, IndexedPage>(studyIndex(index.pages, texts).map((p) => [p.page, p]));
-    if (j.pages.some((p) => !details.has(p))) throw Error("课件索引不完整，请重新提取课件文字");
     const context = j.anchor && studyContext(this.store, j.scope, j.anchor, settings, texts);
+    const adaptive = !!context && !!settings.agentTools && !settings.textOnly && !j.supplement;
+    const details = new Map(studyIndex(index.pages, texts, adaptive).map((p) => [p.page, p]));
+    if (j.pages.some((p) => !details.has(p))) throw Error("课件索引不完整，请重新提取课件文字");
     const plan = (pages: number[], section?: string) =>
       studyBatches(
         pages.map((p) => details.get(p)!),
@@ -234,6 +238,23 @@ export class StudyTasks {
         !j.supplement && context?.fork ? context.imagePages : undefined,
       );
     const parts = j.sections.length ? this.books.parts(this.books.find(j.id)!) : [];
+    // Upgrade paused jobs once. Preserve every finished batch and any partial
+    // page slices or targeted repair jobs, rebatching only untouched whole pages.
+    if (!j.planned && j.batches.length && !j.sections.length && adaptive) {
+      const i = j.batches.findIndex((b) => !b.result);
+      const tail = j.batches.slice(i);
+      if (
+        i >= 0 &&
+        tail.every(
+          (b) =>
+            !b.result && !b.supply && b.slices.every((s) => !s.start && s.end === texts.get(s.page)?.length),
+        )
+      ) {
+        const remaining = unique(tail.flatMap((b) => b.slices.map((s) => s.page)));
+        j.batches.splice(i, tail.length, ...plan(remaining));
+      }
+    }
+    j.planned = true;
     if (!j.batches.length) {
       j.batches = j.sections.length
         ? parts.filter((p) => j.sections.includes(p.id)).flatMap((p) => plan(p.pages, p.id))
@@ -244,7 +265,7 @@ export class StudyTasks {
       context &&
       new StudySession(context, (mode) => {
         j.progress.origin = { title: j.anchor!.title, current: j.anchor!.current, mode };
-        show(mode === "fork" ? "已接续课件对话" : "已载入近期问答");
+        show(mode === "fork" ? "已接续课件对话" : "已匹配相关讲解");
       });
     if (!context) j.progress.origin = undefined;
     try {
@@ -271,7 +292,10 @@ export class StudyTasks {
       const batch = j.batches[k];
       if (batch.result) continue;
       for (const s of batch.slices)
-        if (s.start === 0) s.image = !settings.textOnly && !!details.get(s.page)?.visual;
+        if (s.start === 0)
+          s.image =
+            !settings.textOnly &&
+            !!(details.get(s.page)?.visual || (batch.supply && details.get(s.page)?.images));
       const { slices } = batch,
         pages = unique(slices.map((s) => s.page));
       const images = slices.filter((p) => p.image).map((s) => s.page);
@@ -295,6 +319,9 @@ export class StudyTasks {
       } else {
         const prompt = (materials?: string) => studyPrompt(batch, texts, j.request, title, tail, materials);
         const activity = (stage: string) => show(stage + " · " + group);
+        const active = this.running.get(j.id)!;
+        active.live = { pages };
+        let lastText = 0;
         activity("等待模型");
         try {
           const answer = await retryAI(
@@ -313,6 +340,19 @@ export class StudyTasks {
                 signal,
                 settings,
                 requestId: j.progress.id + "-" + k,
+                update: ({ text, ...info }) => {
+                  if (signal.aborted || !active.live) return;
+                  if (text !== undefined) {
+                    if (Date.now() - lastText < 400 && !Object.keys(info).length) return;
+                    lastText = Date.now();
+                    const headings = [...text.matchAll(/^##\s+(.+?)\s*\[[\d,，、\s～~–—至-]+\]/gm)];
+                    info.heading = headings.at(-1)?.[1].slice(0, 65);
+                    info.drafted = headings.length;
+                    info.characters = text.trim().length;
+                  }
+                  active.live = { ...active.live, ...info };
+                  this.publish(j, false);
+                },
                 activity: (stage) => {
                   if (stage === "发送材料" && !j.pending) {
                     j.pending = true;
@@ -321,6 +361,7 @@ export class StudyTasks {
                   activity(stage);
                 },
                 usage: (total) => {
+                  if (active.live) active.live.tokens = undefined;
                   j.progress.tokens = (j.progress.tokens || 0) + total;
                 },
               }).catch((error) => {
@@ -341,7 +382,9 @@ export class StudyTasks {
           activity("校对页码");
           const parsed = parseStudy(answer.text, slices);
           // A heading alone cannot prove that a requested scan was actually read.
-          batch.result = parsed.result.filter((part) => !part.pages.every((page) => answer.unread?.includes(page)));
+          batch.result = parsed.result.filter(
+            (part) => !part.pages.every((page) => answer.unread?.includes(page)),
+          );
           batch.missing = unique([...parsed.missing, ...(answer.unread || [])]);
           if (batch.section && !batch.result.length) batch.missing = pages;
           for (const s of slices)
@@ -375,6 +418,8 @@ export class StudyTasks {
             }
           }
           throw error;
+        } finally {
+          active.live = undefined;
         }
       }
       if (signal.aborted && this.running.get(j.id)?.job !== j) return;
