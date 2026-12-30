@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
+import { useReadingPosition } from "./useReadingPosition.ts";
 import type { Reader } from "./useReader.ts";
 import { ChatHeader } from "./chat/ChatHeader.tsx";
 import { ChatMessage } from "./chat/ChatMessage.tsx";
@@ -7,84 +8,29 @@ import { Icon } from "./controls.tsx";
 import "./chat/chat.css";
 import type { Rect } from "../shared/types.ts";
 
-const positions = new Map<string, { top: number; follow: boolean }>();
-export function ChatPane({ r, onClose, expanded = false, onExpand }: { r: Reader; onClose: () => void; expanded?: boolean; onExpand?: (value: boolean) => void }) {
+export function ChatPane({ r, onClose, expanded = false, onExpand, active = true }: { r: Reader; onClose: () => void; expanded?: boolean; onExpand?: (value: boolean) => void; active?: boolean }) {
   const [history, setHistory] = useState(false),
     [atBottom, setAtBottom] = useState(true);
   const scroll = useRef<HTMLDivElement>(null),
-    content = useRef<HTMLDivElement>(null),
-    follow = useRef(true),
-    loadedConversation = useRef(""),
-    previousSending = useRef(false),
-    anchor = useRef<{ id?: string; offset: number; bottom: boolean } | null>(
-      null,
-    );
-  const latest = () => {
-    follow.current = true;
-    setAtBottom(true);
-    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  };
-  useLayoutEffect(() => {
-    const el = scroll.current;
-    if (!el) return;
-    if (!r.turns.length) {
-      el.scrollTop = 0;
-      return;
-    }
-    if (loadedConversation.current !== r.conversationId) {
-      loadedConversation.current = r.conversationId;
-      const saved = positions.get(r.conversationId);
-      follow.current = saved?.follow ?? true;
-      el.scrollTop = follow.current ? el.scrollHeight : saved?.top || 0;
-      setAtBottom(follow.current);
-    } else if (follow.current) el.scrollTop = el.scrollHeight;
-  }, [r.turns, r.conversationId]);
+    previousSending = useRef(false);
+  const last = r.turns.at(-1);
+  const positionKey = "chat-position:" + r.conversationId;
+  const { capture, latest } = useReadingPosition({
+    root: scroll,
+    key: positionKey,
+    active: active && !!last && !!r.conversationId && !r.conversationsLoading,
+    end: last ? last.id + ":" + last.answer.length : "",
+    onBottom: setAtBottom,
+    layout: expanded,
+  });
   useEffect(() => {
-    if (r.sending && !previousSending.current) latest();
+    if (active && r.sending && !previousSending.current) latest();
     previousSending.current = r.sending;
-  }, [r.sending]);
-  useEffect(() => {
-    const observer = new ResizeObserver(() => {
-      // The empty state reads from the top; only a conversation follows its latest turn.
-      if (follow.current && scroll.current?.querySelector(".chat-turn"))
-        scroll.current.scrollTop = scroll.current.scrollHeight;
-    });
-    if (content.current) observer.observe(content.current);
-    return () => observer.disconnect();
-  }, []);
+  }, [active, r.sending, latest]);
   const expand = (next: boolean) => {
-    const host = scroll.current;
-    const first =
-      host &&
-      [...host.querySelectorAll<HTMLElement>(".chat-turn")].find(
-        (el) =>
-          el.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
-      );
-    anchor.current = {
-      id: first?.id,
-      offset:
-        first && host
-          ? first.getBoundingClientRect().top - host.getBoundingClientRect().top
-          : 0,
-      bottom: follow.current,
-    };
+    capture();
     onExpand?.(next);
   };
-  useLayoutEffect(() => {
-    const saved = anchor.current,
-      host = scroll.current;
-    if (!saved || !host) return;
-    if (saved.bottom) latest();
-    else if (saved.id) {
-      const item = document.getElementById(saved.id);
-      if (item)
-        host.scrollTop +=
-          item.getBoundingClientRect().top -
-          host.getBoundingClientRect().top -
-          saved.offset;
-    }
-    anchor.current = null;
-  }, [expanded]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (
@@ -161,18 +107,9 @@ export function ChatPane({ r, onClose, expanded = false, onExpand }: { r: Reader
           ref={scroll}
           tabIndex={0}
           aria-label="对话记录"
-          onScroll={(e) => {
-            const el = e.currentTarget,
-              bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-            follow.current = bottom;
-            setAtBottom(bottom);
-            positions.set(r.conversationId, {
-              top: el.scrollTop,
-              follow: bottom,
-            });
-          }}
+          data-position={positionKey}
         >
-          <div className="chat-content" ref={content}>
+          <div className="chat-content">
             {r.conversationsLoading ? (
               <div className="chat-empty-v2">正在打开会话…</div>
             ) : !r.turns.length ? (

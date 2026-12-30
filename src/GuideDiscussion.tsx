@@ -385,7 +385,7 @@ export function Dialogue({
   visible: boolean;
 }) {
   const name = "chat:" + c.conversationId;
-  const root = useLocation(name, !c.loading);
+  const root = useLocation(name, visible && !c.loading);
   const content = useRef<HTMLDivElement>(null),
     follow = useRef(false),
     [away, setAway] = useState(false);
@@ -404,7 +404,7 @@ export function Dialogue({
     }
   };
   useLayoutEffect(() => {
-    if (c.loading) return;
+    if (c.loading || !visible) return;
     follow.current = false;
     if (!localStorage.getItem("guide-location:" + name)) end();
     else if (root.current)
@@ -414,7 +414,7 @@ export function Dialogue({
     });
     if (content.current) observer.observe(content.current);
     return () => observer.disconnect();
-  }, [name, c.loading]);
+  }, [name, c.loading, visible]);
   useLayoutEffect(() => {
     if (locate && root.current && !c.loading && visible) {
       follow.current = false;
@@ -433,6 +433,7 @@ export function Dialogue({
         }}
         onScroll={(e) => {
           const el = e.currentTarget;
+          if (!visible || !el.clientHeight) return;
           const near = el.scrollHeight - el.scrollTop - el.clientHeight < 35;
           follow.current = near;
           setAway(!near);

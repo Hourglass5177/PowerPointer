@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { recentStudies, RecentViews } from "./readingCache.ts";
+import { useReadingPosition } from "./useReadingPosition.ts";
 import { defaultEffort, effortLabel, modelEfforts, selectedModel } from "../shared/ai.ts";
 import {
   studyKey,
@@ -17,7 +19,15 @@ import { subscribeLive } from "./liveEvents.ts";
 import { NotesPane } from "./NotesPane.tsx";
 import type { NotesController } from "./useNotes.ts";
 import type { Reader } from "./useReader.ts";
-import { DiffText, PageLinks, PartHistory, savedDraft, SectionEditor, StudyBody } from "./StudyArticle.tsx";
+import {
+  DiffText,
+  NoteArticle,
+  PageLinks,
+  PartHistory,
+  savedDraft,
+  SectionEditor,
+  StudyBody,
+} from "./StudyArticle.tsx";
 
 function clock(ms: number) {
   const t = Math.floor(ms / 1000);
@@ -94,33 +104,30 @@ type Props = {
 };
 type Panel = "contents" | "generate" | "compare" | "model";
 type Choice = "skip" | "merge" | "replace";
-interface Position {
-  id: string;
-  item: number;
-  offset: number;
-}
-
-function readPosition(key: string): Position | undefined {
-  try {
-    return JSON.parse(localStorage.getItem(key) || "null") || undefined;
-  } catch {
-    return;
-  }
-}
-
+const clipTabs = new RecentViews<boolean>(24);
 export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate, active }: Props) {
   const scope = useMemo(
     () => ({ documentId: r.docId, courseId: r.courseId || undefined }),
     [r.docId, r.courseId],
   );
   const key = studyKey(scope);
-  const [view, setView] = useState<StudyView>();
+  const [view, setView] = useState<StudyView | undefined>(() => recentStudies.get(key));
+  const revision = useRef(0);
+  const receive = useCallback(
+    (next: StudyView) => {
+      revision.current++;
+      recentStudies.set(key, next);
+      setView(next);
+    },
+    [key],
+  );
   const navRef = useRef({ navigate: r.navigateSource, onNavigate });
   navRef.current = { navigate: r.navigateSource, onNavigate };
   const [offline, setOffline] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const [clips, showClips] = useState(!!notes.selected);
+  const [clips, showClips] = useState(() => !!notes.selected || !!clipTabs.get(key));
+  useEffect(() => clipTabs.set(key, clips), [key, clips]);
   const [panel, setPanel] = useState<Panel>();
   const [editing, edit] = useState(""),
     [history, showHistory] = useState("");
@@ -137,7 +144,6 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
   );
   const scroll = useRef<HTMLDivElement>(null);
   const posKey = "study-position:" + key;
-  const pos = useRef<Position | undefined>(undefined);
   const [current, setCurrent] = useState("");
   const parts = view?.parts || [],
     p = view?.progress;
@@ -177,18 +183,18 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
       documentId: scope.documentId,
       ...(scope.courseId ? { courseId: scope.courseId } : {}),
     });
+    const ticket = ++revision.current;
     const next = await api<StudyView>("/study?" + query);
-    setView(next);
-  }, [scope]);
+    if (ticket === revision.current) receive(next);
+  }, [scope, receive]);
   useEffect(() => {
-    if (!active) return;
     let alive = true,
       received = false;
     const off = subscribeLive("/api/study/" + key, {
       message: (data: StudyView) => {
         received = true;
         setOffline(false);
-        setView(data);
+        receive(data);
       },
       error: () => setOffline(true),
     });
@@ -197,10 +203,11 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
     }, 900);
     return () => {
       alive = false;
+      revision.current++;
       off();
       clearTimeout(fallback);
     };
-  }, [active, key, load]);
+  }, [key, load, receive]);
   useEffect(() => {
     if (!active || !offline) return;
     const interval = setInterval(() => void load().catch(() => {}), 2500);
@@ -220,80 +227,14 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
     if (!p && (panel === "compare" || panel === "model")) setPanel(undefined);
   }, [p, panel]);
 
-  const capture = useCallback(() => {
-    const root = scroll.current;
-    if (!root?.clientHeight) return;
-    const top = root.getBoundingClientRect().top;
-    const sections = Array.from(root.querySelectorAll<HTMLElement>("[data-study-section]"));
-    let lo = 0,
-      hi = sections.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (sections[mid].getBoundingClientRect().bottom > top + 12) hi = mid;
-      else lo = mid + 1;
-    }
-    const node = sections[lo];
-    if (!node) return;
-    const blocks = Array.from(
-      node.querySelectorAll<HTMLElement>(
-        ".study-copy > p,.study-copy > h3,.study-copy > ol > li,.study-copy > ul > li",
-      ),
-    );
-    const index =
-      node.getBoundingClientRect().top > top - 12
-        ? -1
-        : blocks.findIndex((el) => el.getBoundingClientRect().bottom > top + 6);
-    const anchor = blocks[index] || node;
-    const id = node.dataset.studySection!;
-    pos.current = { id, item: index, offset: anchor.getBoundingClientRect().top - top };
-    setCurrent(id);
-  }, []);
-  const restore = useCallback(() => {
-    const root = scroll.current,
-      saved = pos.current || readPosition(posKey);
-    if (!root?.clientHeight || !saved) return;
-    const node = Array.from(root.querySelectorAll<HTMLElement>("[data-study-section]")).find(
-      (n) => n.dataset.studySection === saved.id,
-    );
-    if (!node) return;
-    const el =
-      node.querySelectorAll<HTMLElement>(
-        ".study-copy > p,.study-copy > h3,.study-copy > ol > li,.study-copy > ul > li",
-      )[saved.item] || node;
-    root.scrollTop += el.getBoundingClientRect().top - root.getBoundingClientRect().top - saved.offset;
-    setCurrent(saved.id);
-  }, [posKey]);
-  useLayoutEffect(() => {
-    if (active && !activeClips && parts.length && !editing) restore();
-  }, [wide, font, active, activeClips, !!parts.length, restore]);
-  useEffect(() => {
-    const root = scroll.current;
-    if (!root || !parts.length || activeClips || !active) return;
-    let frame = 0,
-      timer: ReturnType<typeof setTimeout>;
-    const remember = () => {
-      if (pos.current)
-        try {
-          localStorage.setItem(posKey, JSON.stringify(pos.current));
-        } catch {}
-    };
-    const moved = () => {
-      if (!frame)
-        frame = requestAnimationFrame(() => {
-          frame = 0;
-          capture();
-        });
-      clearTimeout(timer);
-      timer = setTimeout(remember, 350);
-    };
-    root.addEventListener("scroll", moved, { passive: true });
-    return () => {
-      root.removeEventListener("scroll", moved);
-      cancelAnimationFrame(frame);
-      clearTimeout(timer);
-      remember();
-    };
-  }, [!!parts.length, activeClips, active, capture, posKey]);
+  const review = panel === "compare" && p?.state === "review";
+  const { capture } = useReadingPosition({
+    root: scroll,
+    key: posKey,
+    active: active && !activeClips && !review && !editing && !!(parts.length || view?.preview.length),
+    layout: wide + ":" + font + ":" + !!parts.length,
+    onSection: setCurrent,
+  });
   const go = (id: string) => {
     if (!wide) setPanel(undefined);
     setCurrent(id);
@@ -462,7 +403,6 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
         ? [{ id: q.id, ...select }]
         : [];
     }) || [];
-  const review = panel === "compare" && p?.state === "review";
   return (
     <section
       aria-label="课件笔记"
@@ -474,7 +414,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
           aria-pressed={!activeClips}
           onClick={() => {
             showClips(false);
-            notes.setSelected("");
+            notes.setSelected("", false);
             notes.setDeleted(false);
           }}
         >
@@ -669,10 +609,10 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
         {view && !first && !review && (
           <div className={"study-layout" + (panel === "contents" ? " with-contents" : "")}>
             {panel === "contents" && contents}
-            <div className="study-scroll" ref={scroll}>
-              <div className="study-paper">
+            <div className="study-scroll" ref={scroll} data-position={posKey}>
+              <NoteArticle reader={r} parts={parts} className="study-paper">
                 {!!parts.length && (
-                  <div className="study-doc">
+                  <div className="study-doc" data-no-pick="">
                     <h2>{name}</h2>
                     <div className="study-row">
                       <small>
@@ -696,7 +636,12 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
                   </div>
                 )}
                 {parts.map((s) => (
-                  <section className="study-part" key={s.id} data-study-section={s.id}>
+                  <section
+                    className="study-part"
+                    key={s.id}
+                    data-study-section={s.id}
+                    data-study-page={s.pages[0]}
+                  >
                     {editing === s.id ? (
                       <SectionEditor
                         part={s}
@@ -710,7 +655,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
                           <h2>{s.title}</h2>
                         </div>
                         <StudyBody content={s} clips={s.clips} navigate={navigate} />
-                        <div className="study-row study-actions">
+                        <div className="study-row study-actions" data-no-pick="">
                           <PageLinks pages={s.pages} scope={scope} name={name} navigate={navigate} />
                           <span className="flex-space" />
                           <button
@@ -753,7 +698,12 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
                   </section>
                 ))}
                 {view.preview.map((s, i) => (
-                  <section className="study-part" key={"preview-" + i}>
+                  <section
+                    className="study-part"
+                    key={"preview-" + i}
+                    data-study-section={"preview-" + i}
+                    data-study-page={s.pages[0]}
+                  >
                     <h2>{s.title}</h2>
                     <StudyBody content={s} navigate={navigate} />
                     <PageLinks pages={s.pages} scope={scope} name={name} navigate={navigate} />
@@ -765,7 +715,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
                     <p>整理完的小节会依次出现在这里。</p>
                   </div>
                 )}
-              </div>
+              </NoteArticle>
             </div>
           </div>
         )}

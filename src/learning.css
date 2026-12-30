@@ -86,7 +86,7 @@ input, textarea, select { border-color: #d4d8cf; background: var(--paper); }
 .note-undo button { color: var(--sage); }
 .notes-caption { margin: 0 20px 10px; font-size: 12px; }
 .note-editor { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 12px 20px 24px; }
-.note-editor-heading { display: flex; align-items: center; gap: 4px; margin: 0 -5px 10px; }
+.note-editor-heading { position: sticky; top: -12px; z-index: 1; background: var(--paper); display: flex; align-items: center; gap: 4px; margin: -12px -5px 10px; padding-top: 12px; }
 .note-editor-heading > button { font-size: 12px; padding: 5px; }
 .note-save-status { margin-left: auto; color: var(--sage); font-size: 11px; }
 .note-title { width: 100%; font-size: 20px; line-height: 1.5; font-weight: 600; background: transparent; border: 0; padding: 8px 0; border-radius: 0; }

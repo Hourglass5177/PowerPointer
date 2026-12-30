@@ -174,7 +174,7 @@ export function ChatComposer({ r }: { r: Reader }) {
                   r.navigateSource(ref.page, ref.documentId, ref.rect)
                 }
               >
-                <span>{ref.documentName}</span>
+                <span title={ref.text || ref.documentName}>{ref.kind === "answer" && ref.text ? ref.text : ref.documentName}</span>
                 <small>第 {ref.page} 页 · 返回原位置</small>
               </button>
               <button

@@ -296,6 +296,32 @@ summary::-webkit-details-marker {
   pointer-events: none;
   z-index: 4;
 }
+.selectable-article[data-mode="read"] {
+  cursor: text;
+  user-select: text;
+}
+.selectable-article[data-mode="box"] {
+  cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+}
+.selectable-article[data-mode="box"] [data-no-pick] {
+  cursor: auto;
+  user-select: text;
+}
+.selectable-article[data-mode] .study-actions {
+  user-select: none;
+}
+.selection-box.article-box {
+  position: fixed;
+  pointer-events: none;
+  background: #c45d3022;
+  outline: 1px solid var(--accent);
+  z-index: 41;
+}
+.selection-box.article-box[hidden] {
+  display: none;
+}
 .selection-box span {
   position: absolute;
   left: -2px;

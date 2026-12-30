@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { recentChats } from "./readingCache.ts";
 import type { Conversation, Turn } from "../shared/types.ts";
 import { activeStates } from "../shared/types.ts";
 import { guideStyles, type GuideStyle } from "../shared/guide-view.ts";
@@ -13,12 +14,15 @@ type Draft = { text: string; quote?: string; scope?: string[] };
 export function useGuideChat(r: Reader, o: Overview, readConversation: boolean) {
   const course = o.course?.id || "";
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [id, setId] = useState(""),
+  const [id, setId] = useState(() => {
+    const current = localStorage.getItem("guide-chat:" + course);
+    return current && recentChats.get(current) ? current : "";
+  }),
     [base, setBase] = useState("");
   const [saved, save] = useState<{ id: string; turns: Turn[] }>({ id: "", turns: [] });
   const [generating, setGenerating] = useState(false);
   const [busy, setBusy] = useState(false),
-    [loading, setLoading] = useState(true);
+    [loading, setLoading] = useState(!id);
   const [error, setError] = useState(""),
     [connectionLost, setLost] = useState(false);
   const [style, setStyle] = useState<GuideStyle>(() => {
@@ -36,7 +40,8 @@ export function useGuideChat(r: Reader, o: Overview, readConversation: boolean) 
   const drafts = useRef(new Map<string, Draft>()),
     [, refresh] = useState(0);
   const conversation = conversations.find((c) => c.id === id);
-  const turns = saved.id === id ? saved.turns : [];
+  const snapshot = saved.id === id ? saved.turns : recentChats.get(id);
+  const turns = snapshot || [];
   const revisionId =
     turns.findLast((t) => t.guideRevisionId)?.guideRevisionId ||
     conversation?.guideRevisionId ||
@@ -119,7 +124,10 @@ export function useGuideChat(r: Reader, o: Overview, readConversation: boolean) 
     if (!subscribed) return;
     return subscribeLive("/api/conversations/" + id + "/events", {
       open: () => setLost(false),
-      message: (turns: Turn[]) => save({ id, turns }),
+      message: (turns: Turn[]) => {
+        recentChats.set(id, turns);
+        save({ id, turns });
+      },
       error: () => setLost(true),
     });
   }, [id, subscribed]);
@@ -255,7 +263,7 @@ export function useGuideChat(r: Reader, o: Overview, readConversation: boolean) 
     error,
     setError,
     connectionLost,
-    loading: loading || (subscribed && !!id && saved.id !== id),
+    loading: loading || (subscribed && !!id && !snapshot),
     busy,
     stop: () =>
       action(async () => {

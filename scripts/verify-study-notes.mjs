@@ -28,6 +28,35 @@ const doc = {
   indexStatus: "ready",
 };
 const scope = { documentId: doc.id };
+const otherDoc = { ...doc, id: "b".repeat(64), name: "第 2 章 网络分层" };
+const conversations = ["电路交换", "网络分层"].map((title) => ({
+  id: randomUUID(),
+  title,
+  documentId: doc.id,
+  createdAt: new Date().toISOString(),
+}));
+const longText = (name) =>
+  Array.from({ length: 80 }, (_, i) => "第 " + (i + 1) + " 段，" + name + "的阅读位置应当保留。").join("\n\n");
+const replies = conversations.map((c) => [
+  {
+    id: randomUUID(),
+    conversationId: c.id,
+    question: c.title,
+    state: "completed",
+    answer: longText(c.title),
+    createdAt: new Date().toISOString(),
+    snapshot: {
+      documentId: doc.id,
+      conversationId: c.id,
+      page: 1,
+      selectedText: "",
+      images: [],
+      sources: [],
+      extraPages: [],
+      scope: "page",
+    },
+  },
+]);
 store.put("document", doc);
 const conversationId = randomUUID();
 store.put("conversation", { id: conversationId, documentId: doc.id, title: "电路交换为什么要预留带宽" });
@@ -68,6 +97,18 @@ const tasks = new StudyTasks(
 );
 const app = express();
 app.use(express.json());
+const references = [];
+app.get("/api/attachments/clip.svg", (_, res) =>
+  res
+    .type("svg")
+    .send(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="grey"/></svg>',
+    ),
+);
+app.post("/api/selections", (req, res) => {
+  references.push(req.body);
+  res.json(req.body.selection);
+});
 studyRoutes(app, tasks, notify);
 const models = [
   {
@@ -83,8 +124,27 @@ const models = [
 const data = {
   "/api/auth": { authenticated: true },
   "/api/models": models,
-  "/api/documents": [doc],
-  "/api/notes": [note],
+  "/api/documents": [doc, otherDoc],
+  ["/api/documents/" + doc.id + "/conversations"]: conversations,
+  "/api/notes": [
+    note,
+    {
+      ...note,
+      id: randomUUID(),
+      title: "长摘录",
+      text: longText("摘录"),
+      anchor: {
+        id: randomUUID(),
+        documentId: doc.id,
+        kind: "rectangle",
+        page: 3,
+        rotation: 0,
+        rect: [10, 20, 210, 120],
+        image: "clip.svg",
+        text: "",
+      },
+    },
+  ],
   "/api/ai/config": {
     connections: [{ id: "codex", name: "Codex", protocol: "codex", enabled: true, models }],
     assistants: [],
@@ -112,6 +172,27 @@ const live = attachLiveEvents(server, {
   token,
   events,
   resolve: (channel) => {
+    const index = conversations.findIndex((c) => channel === "/api/conversations/" + c.id + "/events");
+    if (index >= 0) return { event: "conversation:" + index, snapshot: () => replies[index] };
+    if (channel === "/api/study/file:" + otherDoc.id)
+      return {
+        event: "other-book",
+        snapshot: () => ({
+          parts: [
+            {
+              id: "layer",
+              version: "one",
+              pages: [1],
+              text: longText("分层"),
+              clips: [],
+              title: "另一章的主笔记",
+            },
+          ],
+          missing: [],
+          proposals: [],
+          preview: [],
+        }),
+      };
     if (channel === "/api/study/file:" + doc.id)
       return { event: "study:file:" + doc.id, snapshot: () => tasks.view(scope) };
     return { event: "none", snapshot: () => ({ sessions: [], turns: [] }) };
@@ -134,6 +215,7 @@ try {
   page.setDefaultTimeout(7000);
   await page.addInitScript((id) => {
     localStorage.setItem("lecture-last-doc", id);
+    localStorage.setItem("lecture-conv-" + id, "");
     localStorage.setItem("pointer-guide-completed", "1");
     localStorage.setItem("lecture-chat-open", "true");
   }, doc.id);
@@ -181,6 +263,136 @@ try {
   await page.locator(".study-actions button[title=历史版本]").first().click();
   await click("恢复此版本");
   await page.locator(".study-history").waitFor({ state: "hidden" });
+  const book = tasks.view(scope);
+  const last = book.parts.at(-1);
+  tasks.books.edit(scope, last.id, last.version, {
+    title: last.title,
+    text: last.text + "\n\n" + longText("交换"),
+  });
+  notify("file:" + doc.id);
+  await page.getByText("第 80 段，交换", { exact: false }).waitFor();
+  const tabs = page.locator(".side-tabs");
+  const switchTo = (label) => tabs.getByRole("button", { name: label, exact: true }).click();
+  const selectChat = async (i) => {
+    await page.locator(".chat-title").click();
+    await page.locator(".history-select").filter({ hasText: conversations[i].title }).click();
+    await page.locator("#message-" + replies[i][0].id).waitFor();
+  };
+  const study = ".study-scroll:has(.study-paper)",
+    chat = ".chat-scroll";
+  const scrollTo = async (selector, y) => {
+    await page.locator(selector).evaluate((el, y) => {
+      el.scrollTop = y;
+    }, y);
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+  };
+  const check = async (selector, y) => {
+    await page.locator(selector).waitFor();
+    await page.waitForTimeout(250);
+    const actual = await page.locator(selector).evaluate((el) => ({
+      top: el.scrollTop,
+      width: el.clientWidth,
+      height: el.scrollHeight,
+      key: el.dataset.position,
+      position: localStorage.getItem(el.dataset.position),
+      block: [...el.querySelectorAll(".answer > p")]
+        .find((n) => n.getBoundingClientRect().bottom > el.getBoundingClientRect().top)
+        ?.textContent?.slice(0, 24),
+    }));
+    assert.ok(
+      Math.abs(actual.top - y) < 4,
+      "expected " + y + " in " + selector + " got " + JSON.stringify(actual),
+    );
+  };
+  await scrollTo(study, 1470);
+  await switchTo("对话");
+  await selectChat(0);
+  await scrollTo(chat, 980);
+  await switchTo("笔记");
+  await check(study, 1470);
+  await switchTo("对话");
+  await check(chat, 980);
+  await selectChat(1);
+  await scrollTo(chat, 525);
+  await page.evaluate(() => {
+    window.loadingFlashes = [];
+    new MutationObserver((records) => {
+      for (const record of records)
+        for (const node of record.addedNodes)
+          if (/正在打开笔记|正在打开会话/.test(node.textContent))
+            window.loadingFlashes.push(node.textContent.slice(0, 40));
+    }).observe(document.querySelector(".chat-region"), { subtree: true, childList: true });
+  });
+  await selectChat(0);
+  await check(chat, 980);
+  await selectChat(1);
+  await check(chat, 525);
+  await switchTo("笔记");
+  await check(study, 1470);
+  assert.deepEqual(await page.evaluate(() => window.loadingFlashes), []);
+  await page.getByRole("button", { name: "课件", exact: true }).first().click();
+  const openFile = async (file) => page.locator(".sidebar-files button").filter({ hasText: file.name }).click();
+  await openFile(otherDoc);
+  await page.getByText("另一章的主笔记").waitFor();
+  await scrollTo(study, 714);
+  await page.evaluate(() => {
+    window.loadingFlashes = [];
+  });
+  await openFile(doc);
+  await check(study, 1470);
+  await openFile(otherDoc);
+  await check(study, 714);
+  await openFile(doc);
+  await check(study, 1470);
+  await switchTo("对话");
+  await check(chat, 525);
+  assert.deepEqual(await page.evaluate(() => window.loadingFlashes), []);
+  // A new answer arriving while the tab is hidden must not move the bookmark.
+  await page.locator(".jump-latest").click();
+  const previousEnd = await page.locator(chat).evaluate((el) => el.scrollTop);
+  await switchTo("笔记");
+  replies[1] = [
+    ...replies[1],
+    { ...replies[1][0], id: randomUUID(), question: "新回答", answer: longText("新内容") },
+  ];
+  events.emit("conversation:1");
+  await page.locator("#message-" + replies[1][1].id).waitFor({ state: "attached" });
+  await switchTo("对话");
+  await check(chat, previousEnd);
+  await page.locator(".jump-latest").waitFor();
+  await switchTo("笔记");
+  const pick = async (locator) => {
+    await locator.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    const rect = await locator.boundingBox();
+    assert.ok(rect);
+    await page.mouse.move(rect.x + 1, rect.y + 5);
+    await page.mouse.down();
+    await page.mouse.move(rect.x + 160, rect.y + 21, { steps: 6 });
+    await page.mouse.up();
+    await page.getByRole("button", { name: "弹窗解释" }).waitFor();
+    await page.getByLabel("解释补充要求").fill("为什么？");
+  };
+  const line = page.locator(".study-part .study-copy p").filter({ hasText: "第 12 段，交换" });
+  await click("选字");
+  await pick(line);
+  await click("引用到对话");
+  await page.locator(".reference-card").first().waitFor();
+  assert.match(references[0].selection.text, /交换/);
+  assert.equal(references[0].selection.page, 2);
+  assert.equal(references[0].conversationId, conversations[1].id);
+  await switchTo("笔记");
+  await click("展开笔记");
+  await page.keyboard.press("b");
+  await page.locator('.study-paper[data-mode="box"]').waitFor();
+  await pick(line);
+  await click("引用到对话");
+  await page.locator(".reference-card").nth(1).waitFor();
+  assert.match(references[1].selection.text, /交换/);
+  assert.equal(references[1].selection.documentId, doc.id);
+  await switchTo("笔记");
+  await scrollTo(study, 0);
   await page.setViewportSize({ width: 412, height: 800 });
   await page.locator(".mobile-reading-tabs").getByText("笔记").click();
   await page.locator(".study-clip").waitFor();
@@ -188,11 +400,34 @@ try {
   assert.ok(await page.locator(".study").evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
   await click("我的摘录");
   await page.locator(".note-list-item").first().waitFor();
+  const excerpt = page.locator(".note-list-item").filter({ hasText: "长摘录" });
+  await excerpt.click();
+  await scrollTo(".note-body", 480);
+  await click("返回笔记列表");
+  await excerpt.click();
+  await check(".note-body", 480);
+  await click("预览");
+  await scrollTo(".note-editor", 675);
+  await click("返回笔记列表");
+  await excerpt.click();
+  await check(".note-editor", 675);
+  await pick(page.locator(".note-preview p").filter({ hasText: "第 25 段，摘录" }));
+  await click("引用到对话");
+  await page.locator(".reference-card").nth(2).waitFor();
+  assert.match(references[2].selection.text, /摘录/);
+  await page.locator(".mobile-reading-tabs").getByText("笔记").click();
+  await pick(page.locator(".note-crop"));
+  await click("引用到对话");
+  await page.locator(".reference-card").nth(3).waitFor();
+  const crop = references[3].selection;
+  assert.equal(crop.kind, "rectangle");
+  assert.equal(crop.page, 3);
+  assert.ok(crop.rect.every((n, i) => Math.abs(n - [11, 99, 170, 115][i]) < 2));
   assert.equal(requests.length, 2);
   assert.deepEqual(errors, []);
   console.log("Study reader flow passed");
 } catch (error) {
-  if (page) console.error((await page.locator("body").innerText()).slice(-720));
+  if (page) console.error((await page.locator("body").innerText()).slice(-140));
   throw error;
 } finally {
   await browser?.close();

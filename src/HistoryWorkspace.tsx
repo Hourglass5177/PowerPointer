@@ -79,6 +79,7 @@ export function HistoryWorkspace({ r }: { r: Reader }) {
     localStorage.setItem("lecture-conv-" + key, c.id);
     if ((c.courseId || "") === r.courseId && (c.courseId || file.id === r.docId)) r.setConversationId(c.id);
     r.openHistorySource(c.courseId, file.id, file.page);
+    window.dispatchEvent(new Event("pointer:open-chat"));
   };
   const fileLink = (c: HistoryEntry, file: HistoryDocument) => {
     const name = docs.get(file.id)?.name || file.name;

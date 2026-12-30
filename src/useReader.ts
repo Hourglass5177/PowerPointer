@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, useMemo } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useMemo } from "react";
+import { recentChats } from "./readingCache.ts";
 import { api, bootstrap } from "./api.ts";
 import { subscribeLive } from "./liveEvents.ts";
 import { useChatDraft } from "./useChatDraft.ts";
@@ -44,7 +45,7 @@ export function useReader() {
       localStorage.getItem("lecture-last-doc") || "",
     ),
     [conversations, setConversations] = useState<Conversation[]>([]),
-    [conversationId, setConversationId] = useState(""),
+    [choice, selectConversation] = useState({ context: "", id: "" }),
     [conversationsLoading, setConversationsLoading] = useState(true),
     [turns, setTurns] = useState<Turn[]>([]);
   const [courses, setCourses] = useState<Course[]>([]),
@@ -60,6 +61,15 @@ export function useReader() {
     if (id !== courseId) setRestoredCourse("");
   };
   const contextKey = courseId ? `course-${courseId}` : docId;
+  const conversationId = choice.context === contextKey ? choice.id : "";
+  const chapterKey = `lecture-chapter-chat:${contextKey}:${docId}`;
+  const [waitingForChat, setWaitingForChat] = useState(false);
+  const setConversationId = (id: string) => {
+    const cached = id ? recentChats.get(id) : undefined;
+    selectConversation({ context: contextKey, id });
+    setTurns(cached || []);
+    setWaitingForChat(!!id && !cached);
+  };
   const conversationListUrl = courseId
     ? `/conversations?courseId=${courseId}`
     : `/documents/${docId}/conversations`;
@@ -126,9 +136,6 @@ export function useReader() {
     if (documentId === currentDoc.current) return;
     chat.rememberSettings();
     setDocId(documentId);
-    setConversationsLoading(true);
-    setConversationId("");
-    setTurns([]);
     setConversationRequest({ documentId });
   };
   const refreshConversations = async () => {
@@ -264,23 +271,25 @@ export function useReader() {
     const timer = setInterval(() => void refreshDocs().catch(() => {}), 1500);
     return () => clearInterval(timer);
   }, [documents]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!ready) return;
     if (!canChat) {
       setConversationsLoading(false);
       setConversationId("");
-      setTurns([]);
       setConversations([]);
       return;
     }
     let cancelled = false;
-    setConversationsLoading(true);
-    const startNew = conversationRequest?.documentId === docId &&
+    const switchingChapter = conversationRequest?.documentId === docId &&
       conversationRequest !== fulfilledConversationRequest.current;
+    const saved = switchingChapter
+      ? localStorage.getItem(chapterKey) ?? (!courseId ? localStorage.getItem(`lecture-conv-${contextKey}`) : null) ?? ""
+      : localStorage.getItem(`lecture-conv-${contextKey}`);
+    const cached = saved && recentChats.get(saved);
+    setConversationsLoading(!cached && saved !== "");
     localStorage.setItem("lecture-last-doc", docId);
-    setConversationId("");
-    setTurns([]);
-    setConversations([]);
+    setConversationId(cached ? saved : "");
+    if (!switchingChapter || !courseId) setConversations([]);
     setResults([]);
     setSearchText("");
     setSearched(false);
@@ -288,12 +297,13 @@ export function useReader() {
     void api<Conversation[]>(conversationListUrl)
       .then((list) => {
         if (cancelled) return;
-        if (startNew) fulfilledConversationRequest.current = conversationRequest;
+        if (switchingChapter) fulfilledConversationRequest.current = conversationRequest;
         setConversations(list);
-        const saved = localStorage.getItem(`lecture-conv-${contextKey}`);
-        const selected = startNew || saved === "" ? "" :
-          list.find((c) => c.id === saved && !c.archived)?.id || list.find((c) => !c.archived)?.id || "";
-        setConversationId(selected);
+        if (cached ? currentConversation.current !== saved : !currentConversation.current.startsWith("new:")) return;
+        const selected = saved === "" ? "" :
+          list.find((c) => c.id === saved && !c.archived)?.id ||
+          (!switchingChapter && list.find((c) => !c.archived)?.id) || "";
+        if (!cached || selected !== saved) setConversationId(selected);
         localStorage.setItem(`lecture-conv-${contextKey}`, selected);
       })
       .catch((e) => !cancelled && setError(e.message))
@@ -328,15 +338,18 @@ export function useReader() {
     setConnectionLost(false);
     if (!conversationId) return;
     localStorage.setItem(`lecture-conv-${contextKey}`, conversationId);
-    setTurns([]);
+    localStorage.setItem(chapterKey, conversationId);
     return subscribeLive(`/api/conversations/${conversationId}/events`, {
       open: () => setConnectionLost(false),
       message: data => {
         if (
           currentContext.current === contextKey &&
           currentConversation.current === conversationId
-        )
+        ) {
+          recentChats.set(conversationId, data);
           setTurns(data);
+          setWaitingForChat(false);
+        }
       },
       error: () => setConnectionLost(true),
     });
@@ -498,9 +511,9 @@ export function useReader() {
     if (documentId !== docId) { openDocument(documentId!); return; }
     chat.rememberSettings();
     setConversationId("");
-    setTurns([]);
     setPreview(false);
     localStorage.setItem(`lecture-conv-${contextKey}`, "");
+    localStorage.setItem(chapterKey, "");
   };
   const sources = useMemo(() => sourceMap(turns), [turns]);
   const navigateSource = (page: number, documentId = docId, rect?: Rect, rects?: Rect[]) => {
@@ -575,6 +588,8 @@ export function useReader() {
   };
   const deleteConversation = async (id: string) => {
     await api(`/conversations/${id}`, { method: "DELETE" });
+    recentChats.delete(id);
+    localStorage.removeItem("chat-position:" + id);
     for (const key of Object.keys(localStorage))
       if (
         (key.startsWith("lecture-draft-") ||
@@ -606,7 +621,7 @@ export function useReader() {
     ...chat,
     send: async () => { if (canChat && !conversationsLoading && requireAI()) await chat.send(); },
     canChat: canChat && !conversationsLoading,
-    conversationsLoading,
+    conversationsLoading: conversationsLoading || waitingForChat,
     requireAI,
     workspaceView,
     setWorkspaceView,

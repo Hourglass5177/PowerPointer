@@ -1,8 +1,8 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type PointerEvent } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { guideSections, readingBlocks } from "../shared/guide-view.ts";
-import { normalizedRect } from "../shared/geometry.ts";
-import type { Rect, Source, Turn, KnowledgeRevision } from "../shared/types.ts";
-import { selectedOrBlock, requestPointer } from "./selection.ts";
+import { SelectableArticle } from "./SelectableArticle.tsx";
+import type { Source, Turn, KnowledgeRevision } from "../shared/types.ts";
+import { requestPointer } from "./selection.ts";
 import type { Reader } from "./useReader.ts";
 import { RichAnswer } from "./RichAnswer.tsx";
 
@@ -70,46 +70,6 @@ export const Near = memo(function Near({
   );
 });
 
-function boxText(root: HTMLElement, box: Rect) {
-  const hit = (r: DOMRect) =>
-    r.width && r.height && r.right > box[0] && r.left < box[2] && r.bottom > box[1] && r.top < box[3];
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const range = document.createRange(),
-    math = new Set<Element>();
-  let out = "",
-    last: Element | null = null;
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const parent = node.parentElement!;
-    if (parent.closest("button,.katex-mathml,summary")) continue;
-    range.selectNodeContents(node);
-    if (!hit(range.getBoundingClientRect())) continue;
-    const formula = parent.closest(".katex");
-    if (formula && math.has(formula)) continue;
-    let text = "";
-    if (formula) {
-      math.add(formula);
-      text = formula.querySelector("annotation")?.textContent || formula.textContent || "";
-    } else {
-      const body = node.textContent || "";
-      const rect = range.getBoundingClientRect();
-      if (rect.left >= box[0] && rect.right <= box[2] && rect.top >= box[1] && rect.bottom <= box[3]) text = body;
-      else
-        for (let i = 0; i < body.length; ) {
-          const n = body.codePointAt(i)! > 65535 ? 2 : 1;
-          range.setStart(node, i);
-          range.setEnd(node, i + n);
-          if (hit(range.getBoundingClientRect())) text += body.slice(i, i + n);
-          i += n;
-        }
-    }
-    const block = parent.closest("p,li,th,td,h1,h2,h3,h4,tr,pre,blockquote");
-    if (text) {
-      out += (last !== block ? "\n" : "") + text;
-      last = block;
-    }
-  }
-  return out.trim();
-}
 type TextProps = {
   id: string;
   revision?: KnowledgeRevision;
@@ -163,8 +123,6 @@ export function GuideText({ id, revision, turn, reader: r, attach }: TextProps) 
     [text, id],
   );
   const map = useMemo(() => sourceMap(revision, turn), [revision, turn?.snapshot.sources, turn?.toolSources]);
-  const drag = useRef<number[] | null>(null),
-    marker = useRef<HTMLDivElement>(null);
   const show = (text: string, x: number, y: number) => {
     const documentId =
       r.course?.selectedDocumentIds.find((doc) => r.documents.some((d) => d.id === doc)) ||
@@ -190,61 +148,8 @@ export function GuideText({ id, revision, turn, reader: r, attach }: TextProps) 
       position: { x, y: y + 10 },
     });
   };
-  const clear = () => {
-    drag.current = null;
-    if (marker.current) marker.current.hidden = true;
-  };
-  const box = (e: PointerEvent) => normalizedRect(drag.current as [number, number], [e.clientX, e.clientY]);
   return (
-    <div
-      className="guide-article answer answer-v2"
-      data-mode={r.pointerMode}
-      onContextMenu={(e) => {
-        if (r.pointerMode === "none") return;
-        const value = selectedOrBlock(e, e.currentTarget);
-        if (value) {
-          e.preventDefault();
-          show(value, e.clientX, e.clientY);
-        }
-      }}
-      onPointerDown={(e) => {
-        if (!r.boxMode || e.button !== 0 || (e.target as Element).closest("button,a,summary")) return;
-        e.preventDefault();
-        e.currentTarget.setPointerCapture(e.pointerId);
-        drag.current = [e.clientX, e.clientY];
-      }}
-      onPointerMove={(e) => {
-        if (!drag.current || !marker.current) return;
-        const [x, y, right, bottom] = box(e);
-        marker.current.hidden = false;
-        Object.assign(marker.current.style, {
-          left: x + "px",
-          top: y + "px",
-          width: right - x + "px",
-          height: bottom - y + "px",
-        });
-      }}
-      onPointerCancel={clear}
-      onLostPointerCapture={clear}
-      onPointerUp={(e) => {
-        if (drag.current) {
-          const bounds = box(e);
-          clear();
-          if (bounds[2] - bounds[0] > 5 && bounds[3] - bounds[1] > 5)
-            show(boxText(e.currentTarget, bounds), e.clientX, e.clientY);
-        } else if (r.pointerMode === "read" && e.button === 0) {
-          const selection = window.getSelection();
-          if (
-            selection?.anchorNode &&
-            selection.focusNode &&
-            e.currentTarget.contains(selection.anchorNode) &&
-            e.currentTarget.contains(selection.focusNode)
-          )
-            show(selection.toString(), e.clientX, e.clientY);
-        }
-      }}
-    >
-      <div hidden ref={marker} className="guide-box selection-box" />
+    <SelectableArticle className="guide-article answer answer-v2" mode={r.pointerMode} show={show}>
       {parts.map((p, i) => {
         const body = <Rendered text={p.text} sources={map} navigate={r.navigateSource} />;
         return (
@@ -258,7 +163,7 @@ export function GuideText({ id, revision, turn, reader: r, attach }: TextProps) 
           </Near>
         );
       })}
-    </div>
+    </SelectableArticle>
   );
 }
 
@@ -304,7 +209,7 @@ export function useLocation(key: string, ready: boolean, onSection?: (section: s
     const el = root.current;
     if (!ready || !el) return;
     const name = "guide-location:" + key;
-    let frame = 0,
+    let disposed = false, frame = 0,
       timer = 0,
       position = "",
       previous = "";
@@ -345,7 +250,7 @@ export function useLocation(key: string, ready: boolean, onSection?: (section: s
         if (saved.paragraph >= 0)
           requestAnimationFrame(() =>
             requestAnimationFrame(() => {
-              if (!el.isConnected) return;
+              if (disposed || !el.isConnected || !el.clientHeight) return;
               const part = el.querySelector<HTMLElement>('[data-anchor="' + CSS.escape(saved.anchor) + '"]');
               const p = part?.querySelectorAll<HTMLElement>("p,li,th,td,h1,h2,h3,h4,pre")[saved.paragraph];
               if (p) el.scrollTop += p.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.within;
@@ -358,6 +263,7 @@ export function useLocation(key: string, ready: boolean, onSection?: (section: s
     el.addEventListener("scroll", scroll, { passive: true });
     scroll();
     return () => {
+      disposed = true;
       el.removeEventListener("scroll", scroll);
       cancelAnimationFrame(frame);
       clearTimeout(timer);

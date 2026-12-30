@@ -1,5 +1,9 @@
-import { Fragment, memo, useEffect, useRef, useState } from "react";
-import type { LearningNote, Rect, Source } from "../shared/types.ts";
+import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from "react";
+import type { LearningNote, Rect, Source, SelectionRef } from "../shared/types.ts";
+import { normalizedRect } from "../shared/geometry.ts";
+import { SelectableArticle } from "./SelectableArticle.tsx";
+import { requestPointer } from "./selection.ts";
+import type { Reader } from "./useReader.ts";
 import {
   clipPattern,
   clipToken,
@@ -32,13 +36,80 @@ export function savedDraft(part: StudyPart): NoteDraft | undefined {
   } catch {}
 }
 
+// Map a box inside an inserted clipping back to the source PDF coordinates.
+function imageBox(image: Element, bounds: Rect, source: SelectionRef) {
+  const { left, top, width, height } = image.getBoundingClientRect();
+  const [x0, y0, x1, y1] = source.rect!;
+  const point = (x: number, y: number) => {
+    const u = Math.min(1, Math.max(0, (x - left) / width));
+    const v = Math.min(1, Math.max(0, (y - top) / height));
+    const [a, b] =
+      source.rotation === 90
+        ? [v, u]
+        : source.rotation === 180
+          ? [1 - u, v]
+          : source.rotation === 270
+            ? [1 - v, 1 - u]
+            : [u, 1 - v];
+    return [x0 + a * (x1 - x0), y0 + b * (y1 - y0)];
+  };
+  return normalizedRect(point(bounds[0], bounds[1]), point(bounds[2], bounds[3]));
+}
+
+export function NoteArticle({
+  reader,
+  className,
+  parts,
+  note,
+  children,
+}: {
+  reader: Reader;
+  className: string;
+  parts?: StudyPart[];
+  note?: LearningNote;
+  children: ReactNode;
+}) {
+  const show = (text: string, x: number, y: number, origin: Element, box?: Rect) => {
+    const section = origin.closest<HTMLElement>("[data-study-section]")?.dataset;
+    const clip = origin.closest<HTMLElement>("[data-study-clip]")?.dataset.studyClip;
+    const source = clip
+      ? parts?.find((s) => s.id === section?.studySection)?.clips.find((c) => c.id === clip)?.anchor
+      : note?.anchor;
+    const doc = reader.documents.find((d) => d.id === (source?.documentId || note?.documentId)) || reader.doc;
+    if (!doc) return;
+    const anchor = source?.documentId === doc.id ? source : undefined;
+    const rect =
+      box && anchor?.rect && origin.matches("img[data-note-image]") ? imageBox(origin, box, anchor) : undefined;
+    if (!rect && !text.trim()) return;
+    requestPointer({
+      selection: {
+        id: crypto.randomUUID(),
+        kind: rect ? "rectangle" : "answer",
+        documentId: doc.id,
+        documentName: doc.name,
+        page: anchor?.page || Number(section?.studyPage) || doc.page,
+        rotation: anchor?.rotation ?? doc.rotation,
+        rect,
+        text,
+      },
+      position: { x, y: y + 10 },
+    });
+  };
+  return (
+    <SelectableArticle className={className} mode={reader.pointerMode} show={show}>
+      {children}
+    </SelectableArticle>
+  );
+}
+
 function Clip({ clip, navigate }: { clip: StudyClip; navigate: Jump }) {
   const a = clip.anchor;
   return (
-    <aside className="study-clip">
+    <aside className="study-clip" data-study-clip={clip.id}>
       <strong>{clip.title || "我的摘录"}</strong>
       {a?.kind === "rectangle" && (a.image || a.rect) && (
         <img
+          data-note-image=""
           loading="lazy"
           alt={clip.title || "框选内容"}
           src={
@@ -191,6 +262,7 @@ export function SectionEditor({
   return (
     <div
       className="study-edit"
+      data-no-pick=""
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
           e.preventDefault();

@@ -64,6 +64,9 @@ function App() {
   const overview = useOverview(r, reading);
   const notes = useNotes(r, reading.notesVersion);
   const [sideView, setSideView] = useState<"chat" | "notes">("chat");
+  const notesKey = JSON.stringify([r.courseId, r.docId]);
+  const [openNotesKey, setOpenNotesKey] = useState("");
+  useEffect(() => { if (sideView === "notes") setOpenNotesKey(notesKey); }, [sideView, notesKey]);
   const [wideNotes,setWideNotes]=useState(false);
   const [expanded, setExpanded] = useState(false), [guide, setGuide] = useState(false);
   const guideChecked = useRef(false), pendingNote = useRef<LearningNote | undefined>(undefined);
@@ -140,6 +143,7 @@ function App() {
   }, [windowWidth < 1200]);
   const showChat = narrow ? mobileChat : chatOpen;
   const notesOnly=wideNotes && !narrow && showChat && sideView==="notes";
+  const notesFocused = r.workspaceView === "reading" && (notesOnly || (narrow && mobileChat && sideView === "notes"));
   useEffect(()=>{if(!showChat || narrow || sideView!=="notes")setWideNotes(false);},[showChat,narrow,sideView]);
   useEffect(()=>setWideNotes(false),[r.docId,r.courseId]);
   const showNav = windowWidth >= 1200 ? navOpen : navOverlay;
@@ -290,7 +294,7 @@ function App() {
           detail.querySelector("summary")?.focus();
         } else if (target.closest('[role="dialog"],.chat-popup')) return;
         else if (navOverlay) closeNav();
-        else if (notesOnly && !target.closest("input,textarea,select")) setWideNotes(false);
+        else if (notesOnly && r.pointerMode === "none" && !target.closest("input,textarea,select")) setWideNotes(false);
         else if (showJobs) setShowJobs(false);
         else if (r.searchOpen && target.closest(".navigation")) {
           r.setSearchOpen(false);
@@ -320,7 +324,7 @@ function App() {
           r.workspaceView === "reading" &&
           !!r.doc &&
           !(r.course && !r.course.documentIds.length) &&
-          !(narrow && mobileChat) && !notesOnly,
+          (!(narrow && mobileChat) || notesFocused),
         blocked:
           !!target.closest(
             'input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role=dialog],[role=menu],details[open]',
@@ -332,6 +336,7 @@ function App() {
         singleKeys,
       };
       const action = readingShortcut(e, context);
+      if (notesFocused && (!action || !["text","box","help"].includes(action))) return;
       if(r.workspaceView==="overview" && (!action || !["text","box","search","help"].includes(action)))return;
       if (action) {
         e.preventDefault();
@@ -492,7 +497,7 @@ function App() {
           </span>
           {(r.workspaceView==="reading" || r.workspaceView==="overview") && (
             <>
-              <div className="reader-tools" data-guide={r.workspaceView==="overview"} hidden={notesOnly && r.workspaceView==="reading"}>
+              <div className="reader-tools" data-guide={r.workspaceView==="overview"}>
                 <button
                   disabled={r.workspaceView==="overview"?!r.course:!r.doc}
                   aria-pressed={r.pointerMode === "read"}
@@ -513,7 +518,7 @@ function App() {
                   <Icon name="box" size={16} />
                   <span>选框</span>
                 </button>
-                <button
+                {!notesFocused && <button
                   disabled={r.workspaceView==="overview"?!r.course:!r.doc}
                   onClick={actions.search}
                   title={r.workspaceView==="overview"?"搜索总览与对话 (Ctrl/Cmd + F)":"搜索课件 (Ctrl/Cmd + F)"}
@@ -521,8 +526,8 @@ function App() {
                 >
                   <Icon name="search" size={16} />
                   <span>搜索</span>
-                </button>
-                {r.workspaceView==="reading" && <><details className="popover">
+                </button>}
+                {r.workspaceView==="reading" && !notesFocused && <><details className="popover">
                   <summary>
                     适配
                     <Icon name="down" size={12} />
@@ -697,11 +702,11 @@ function App() {
                   />
                 )}
                 <div className="side-tabs" aria-label="阅读侧栏"><button aria-pressed={sideView === "chat"} onClick={() => setSideView("chat")}>对话</button><button aria-pressed={sideView === "notes"} onClick={() => { setSideView("notes"); setExpanded(false); }}>笔记</button><span className="flex-space" />{sideView === "notes" && <button aria-label="收起笔记" onClick={closeChat}><Icon name="close" size={16} /></button>}</div>
-                <div className="side-pane" hidden={sideView !== "chat"}><ChatPane r={r} onClose={closeChat} expanded={expanded} onExpand={setExpanded} /></div>
+                <div className="side-pane" hidden={sideView !== "chat"}><ChatPane r={r} onClose={closeChat} expanded={expanded} onExpand={setExpanded} active={showChat && sideView==="chat" && r.workspaceView==="reading"} /></div>
                 <div className="side-pane" hidden={sideView !== "notes"}>
-                  {sideView==="notes" && <StudyPane key={JSON.stringify([r.courseId,r.docId])}
+                  {(sideView==="notes" || openNotesKey===notesKey) && <StudyPane key={notesKey}
                     r={r} notes={notes} wide={notesOnly} narrow={narrow} onWide={setWideNotes} defaults={reading.settings}
-                    active={showChat && r.workspaceView==="reading"}
+                    active={showChat && sideView==="notes" && r.workspaceView==="reading"}
                     onNavigate={()=>{setWideNotes(false);if(narrow)setMobileChat(false);}}/>}
                 </div>
               </div>
@@ -886,7 +891,7 @@ function App() {
       {pointerMenu && <SelectionPanel key={pointerMenu.selection.id} request={pointerMenu} r={r} reading={reading}
         dismiss={() => setPointerMenu(undefined)}
         onNote={async () => { const note = await notes.create({anchor:pointerMenu.selection,...(pointerMenu.onReference?{text:pointerMenu.selection.text}:{})}); window.getSelection()?.removeAllRanges(); openNotes(note.id); }}
-        onReference={async () => { if(pointerMenu.onReference){pointerMenu.onReference();window.getSelection()?.removeAllRanges();return} await r.addReference(pointerMenu.selection); setSideView("chat"); if(narrow)setMobileChat(true); else setChatOpen(true); window.getSelection()?.removeAllRanges(); r.input.current?.focus(); }} />}
+        onReference={async () => { if(pointerMenu.onReference){pointerMenu.onReference();window.getSelection()?.removeAllRanges();return} await r.addReference(pointerMenu.selection); setSideView("chat"); if(narrow)setMobileChat(true); else setChatOpen(true); window.getSelection()?.removeAllRanges(); requestAnimationFrame(()=>r.input.current?.focus({preventScroll:true})); }} />}
       {showJobs && r.jobs.length > 0 && (
         <section className="import-tray" aria-label="导入任务">
           <div className="pane-heading">
