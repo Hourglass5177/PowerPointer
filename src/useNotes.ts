@@ -22,6 +22,7 @@ export function useNotes(r: Reader, revision: number) {
     if (activeScope.current === scope) setNotes(list);
   };
   useEffect(() => { setSelected(""); setUndo(undefined); setQuery(""); setAllChapters(false); setDeleted(false); }, [scope]);
+  useEffect(()=>{setSelected("");setDeleted(false);},[r.docId]);
   useEffect(() => {
     if (!r.ready || !scope) { setNotes([]); return; }
     let disposed = false;

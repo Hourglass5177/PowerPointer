@@ -283,6 +283,8 @@ export class Lifecycle {
     visit(this.store.all("context"));
     visit(this.store.all("selection"));
     visit(this.store.all("note"));
+    // Restorable study revisions keep their inserted images even after the original clipping is gone.
+    visit(this.store.all("studyAttachment"));
     visit(this.store.all("knowledgeSession"));
     const folder = path.join(this.store.dir, "attachments");
     if (existsSync(folder))

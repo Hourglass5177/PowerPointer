@@ -22,7 +22,7 @@ import { Icon, Tool, ResizeHandle } from "./controls.tsx";
 import { api } from "./api.ts";
 import { useReadingWindows } from "./useReadingWindows.ts";
 import { ReadingWindows } from "./ReadingWindows.tsx";
-import { NotesPane } from "./NotesPane.tsx";
+import { StudyPane } from "./StudyPane.tsx";
 import { useNotes } from "./useNotes.ts";
 import { Welcome, LearningGuide, ConnectionSetup } from "./Onboarding.tsx";
 import { AIConnectionCenter } from "./AIConnectionCenter.tsx";
@@ -40,6 +40,7 @@ import "./power-pointer.css";
 import "./workspace.css";
 import "./learning.css";
 import "./mind-map.css";
+import "./study.css";
 import { applyChatFont, readChatFont } from "./chatFont.ts";
 applyChatFont(readChatFont());
 function useSaved<T>(key: string, fallback: T) {
@@ -63,6 +64,7 @@ function App() {
   const overview = useOverview(r, reading);
   const notes = useNotes(r, reading.notesVersion);
   const [sideView, setSideView] = useState<"chat" | "notes">("chat");
+  const [wideNotes,setWideNotes]=useState(false);
   const [expanded, setExpanded] = useState(false), [guide, setGuide] = useState(false);
   const guideChecked = useRef(false), pendingNote = useRef<LearningNote | undefined>(undefined);
   useEffect(() => {
@@ -137,6 +139,9 @@ function App() {
     setNavOverlay(false);
   }, [windowWidth < 1200]);
   const showChat = narrow ? mobileChat : chatOpen;
+  const notesOnly=wideNotes && !narrow && showChat && sideView==="notes";
+  useEffect(()=>{if(!showChat || narrow || sideView!=="notes")setWideNotes(false);},[showChat,narrow,sideView]);
+  useEffect(()=>setWideNotes(false),[r.docId,r.courseId]);
   const showNav = windowWidth >= 1200 ? navOpen : navOverlay;
   const openNotes = (id?: string) => {
     r.setWorkspaceView("reading"); setSideView("notes"); setExpanded(false);
@@ -285,6 +290,7 @@ function App() {
           detail.querySelector("summary")?.focus();
         } else if (target.closest('[role="dialog"],.chat-popup')) return;
         else if (navOverlay) closeNav();
+        else if (notesOnly && !target.closest("input,textarea,select")) setWideNotes(false);
         else if (showJobs) setShowJobs(false);
         else if (r.searchOpen && target.closest(".navigation")) {
           r.setSearchOpen(false);
@@ -314,7 +320,7 @@ function App() {
           r.workspaceView === "reading" &&
           !!r.doc &&
           !(r.course && !r.course.documentIds.length) &&
-          !(narrow && mobileChat),
+          !(narrow && mobileChat) && !notesOnly,
         blocked:
           !!target.closest(
             'input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role=dialog],[role=menu],details[open]',
@@ -486,7 +492,7 @@ function App() {
           </span>
           {(r.workspaceView==="reading" || r.workspaceView==="overview") && (
             <>
-              <div className="reader-tools" data-guide={r.workspaceView==="overview"}>
+              <div className="reader-tools" data-guide={r.workspaceView==="overview"} hidden={notesOnly && r.workspaceView==="reading"}>
                 <button
                   disabled={r.workspaceView==="overview"?!r.course:!r.doc}
                   aria-pressed={r.pointerMode === "read"}
@@ -617,7 +623,7 @@ function App() {
             <Welcome r={r} onGuide={() => setGuide(true)} onManual={() => manual.open("start")} />
           ) : (
             <main
-              className="workspace"
+              className={"workspace"+(notesOnly?" notes-only":"")}
               style={
                 {
                   "--chat-width": `${chatWidth}px`,
@@ -632,7 +638,7 @@ function App() {
                 <PdfReader
                   doc={r.doc}
                   interactionEnabled={
-                    !manual.route && r.workspaceView === "reading" && !(narrow && mobileChat)
+                    !manual.route && r.workspaceView === "reading" && !(narrow && mobileChat) && !notesOnly
                   }
                   wheelEnabled={wheelEnabled}
                   onZoom={zoom}
@@ -680,9 +686,9 @@ function App() {
                 />
               </section>
               <div className="chat-region" hidden={!showChat}>
-                {!narrow && (
+                {!narrow && !notesOnly && (
                   <ResizeHandle
-                    label="调整问答宽度"
+                    label={sideView==="notes"?"调整笔记宽度":"调整问答宽度"}
                     value={chatWidth}
                     min={320}
                     max={520}
@@ -692,11 +698,16 @@ function App() {
                 )}
                 <div className="side-tabs" aria-label="阅读侧栏"><button aria-pressed={sideView === "chat"} onClick={() => setSideView("chat")}>对话</button><button aria-pressed={sideView === "notes"} onClick={() => { setSideView("notes"); setExpanded(false); }}>笔记</button><span className="flex-space" />{sideView === "notes" && <button aria-label="收起笔记" onClick={closeChat}><Icon name="close" size={16} /></button>}</div>
                 <div className="side-pane" hidden={sideView !== "chat"}><ChatPane r={r} onClose={closeChat} expanded={expanded} onExpand={setExpanded} /></div>
-                <div className="side-pane" hidden={sideView !== "notes"}><NotesPane r={r} notes={notes} onNavigate={() => { if (narrow) setMobileChat(false); }} /></div>
+                <div className="side-pane" hidden={sideView !== "notes"}>
+                  {sideView==="notes" && <StudyPane key={JSON.stringify([r.courseId,r.docId])}
+                    r={r} notes={notes} wide={notesOnly} narrow={narrow} onWide={setWideNotes} defaults={reading.settings}
+                    active={showChat && r.workspaceView==="reading"}
+                    onNavigate={()=>{setWideNotes(false);if(narrow)setMobileChat(false);}}/>}
+                </div>
               </div>
             </main>
           )}
-          <footer className="statusbar">
+          <footer className="statusbar" hidden={notesOnly}>
             <div className="page-controls">
               <Tool
                 icon="left"

@@ -106,6 +106,10 @@ export class Store {
     // Streaming re-reads a conversation many times a second; it must not parse every turn.
     this.db.exec("CREATE INDEX IF NOT EXISTS turn_conversation ON records(json_extract(body,'$.conversationId')) WHERE kind='turn'");
   }
+  removeStudyContext(owner:string) {
+    this.remove("nativeContinuation",owner);
+    this.db.prepare("DELETE FROM records WHERE kind='contextMaterial' AND json_extract(body,'$.owner')=?").run(owner);
+  }
   all<T>(kind: string): T[] {
     return (
       this.db
