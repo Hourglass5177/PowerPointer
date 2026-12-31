@@ -13,4 +13,6 @@ test("explanation preferences are separate and preserve explicit off values",()=
  assert.equal(accessed,explanationSettingsKey);assert.equal(result?.model,"astra");assert.equal(result?.webSearch,false);assert.equal(result?.textOnly,false);assert.ok(!("prompt" in result!));assert.ok(!("question" in result!));
  assert.equal(readExplanationSettings({getItem:()=>"broken"}),undefined);
  assert.equal(readExplanationSettings({getItem:()=>JSON.stringify({model:123,webSearch:"yes"})}),undefined);
+ for (const deepThinking of [true, false])
+   assert.equal(readExplanationSettings({getItem:()=>JSON.stringify({deepThinking})})?.deepThinking,deepThinking);
 });

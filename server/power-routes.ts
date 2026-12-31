@@ -512,6 +512,7 @@ export function powerRoutes(
     lifecycle.collect();
     res.json({ deleted: true });
   });
+  const explanationSettings = aiSettingsSchema.extend({ deepThinking: z.boolean().optional() });
   app.get("/api/reading", (_req, res) => res.json(reading.state()));
   app.post("/api/reading", (req, res) =>
     res.json(
@@ -523,7 +524,7 @@ export function powerRoutes(
             conversationId: id.optional(),
             courseId: id.optional(),
             selection: selectionSchema,
-            settings: aiSettingsSchema,
+            settings: explanationSettings,
             layout: layoutSchema,
           })
           .parse(req.body),
@@ -537,7 +538,7 @@ export function powerRoutes(
         z
           .object({
             draft: z.string().optional(),
-            settings: aiSettingsSchema.optional(),
+            settings: explanationSettings.optional(),
             layout: layoutSchema.optional(),
           })
           .parse(req.body),

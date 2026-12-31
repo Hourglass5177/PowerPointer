@@ -113,6 +113,7 @@ export interface QuestionSnapshot {
   reasoningEffort?: string;
   agentTools?: boolean;
   webSearch?: boolean;
+  deepThinking?: boolean;
   courseId?: string;
   documentIds?: string[];
   knowledgeRevisionId?: string;
@@ -160,6 +161,8 @@ export interface Turn {
   tools?: ToolActivity[];
   toolSources?: Source[];
   tokenUsage?: { input: number; output: number; total: number };
+  /** Last model request, independent of cumulative usage across tool calls. */
+  contextUsage?: { tokens: number; window?: number; compactAt?: number; compacted?: boolean };
   readingSessionId?: string;
   connectionId?: string;
   connectionName?: string;
@@ -194,7 +197,7 @@ export interface SelectionRef {
 }
 export type AISettings = Pick<
   QuestionSnapshot,
-  "model" | "reasoningEffort" | "webSearch" | "agentTools" | "connectionId" | "assistantId" | "textOnly" | "assistantSnapshot"
+  "model" | "reasoningEffort" | "webSearch" | "deepThinking" | "agentTools" | "connectionId" | "assistantId" | "textOnly" | "assistantSnapshot"
 > & { execution?: AIExecutionPolicy; capacity?: ModelCapacity };
 export interface CourseFile {
   path: string;
@@ -332,6 +335,7 @@ export interface ContextSnapshot {
 }
 export interface ReadingSession {
   revision?: number;
+  threadDeepThinking?: boolean;
   contextVersion?: string;
   forkFrom?: { threadId: string; turnId: string; connectionId: string; model: string; contextVersion?: string };
   readingSeed?: ReadingSeed;

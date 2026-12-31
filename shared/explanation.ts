@@ -6,7 +6,7 @@ export function readExplanationSettings(storage: Pick<Storage, "getItem">): AISe
     if (!value || typeof value !== "object") return;
     const result: Record<string, string | boolean> = {};
     for (const key of ["connectionId", "model", "reasoningEffort", "assistantId"]) if (typeof value[key] === "string" && value[key]) result[key] = value[key];
-    for (const key of ["webSearch", "agentTools", "textOnly"]) if (typeof value[key] === "boolean") result[key] = value[key];
+    for (const key of ["webSearch", "deepThinking", "agentTools", "textOnly"]) if (typeof value[key] === "boolean") result[key] = value[key];
     return Object.keys(result).length ? result : undefined;
   } catch { return; }
 }

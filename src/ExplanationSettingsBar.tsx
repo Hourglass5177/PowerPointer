@@ -50,6 +50,9 @@ export function ExplanationSettingsBar({r, value, onChange, anchor, owner, visib
         {!effort && <option value="">默认</option>}{modelEfforts(model).map(item => <option key={item} value={item}>{effortLabel(item)}</option>)}
       </select>
       <button className="explanation-web" aria-label="解释联网" aria-pressed={!!value.webSearch} title={value.webSearch ? "联网已开启" : "联网已关闭"} disabled={disabled} onClick={() => update({webSearch:!value.webSearch})}><Icon name="globe" size={16} /></button>
+      <button className="explanation-web" aria-label="深度思考" aria-pressed={!!value.deepThinking}
+        title={value.deepThinking ? "深度思考已开启 · 接续原对话" : "深度思考已关闭 · 只带选区和附近页，开启后接续原对话"}
+        disabled={disabled} onClick={() => update({deepThinking:!value.deepThinking})}><Icon name="brain" size={16} /></button>
       <button ref={moreButton} className="explanation-more" aria-label="更多解释设置" aria-haspopup="dialog" aria-expanded={menu === "more"} disabled={disabled} onClick={() => setMenu(menu === "more" ? null : "more")}>···</button>
     </div>
     {menu && <div className="explanation-popover" role="dialog" aria-label={menu === "model" ? "选择解释模型" : "更多解释设置"}

@@ -167,6 +167,8 @@ export class Codex extends EventEmitter {
   public readonly storage: CodexStorage;
   private readonly dataDir: string;
   private runtimeConfig: Record<string, unknown>;
+  private contextWindow?: number;
+  private compactAt?: number;
   constructor(
     dataDir: string,
     private startupOptions: AIOptions = {},
@@ -378,6 +380,9 @@ export class Codex extends EventEmitter {
     }, Math.max(1, deadline - Date.now()));
     p.stdin.write(JSON.stringify({ method: "initialized", params: {} }) + "\n");
     const config = await this.rpc("config/read", { includeLayers: false }, Math.max(1, deadline - Date.now()));
+    const { model_context_window: window, model_auto_compact_token_limit: limit } = config.config || {};
+    this.contextWindow = Number.isSafeInteger(window) && window > 0 ? window : undefined;
+    this.compactAt = Number.isSafeInteger(limit) && limit > 0 ? limit : undefined;
     if (
       config.config?.openai_base_url ||
       (config.config?.chatgpt_base_url &&
@@ -549,11 +554,11 @@ export class Codex extends EventEmitter {
     };
     if (options.forkFrom) {
       const from = options.forkFrom;
-      if (threadId || !options.ephemeral || !from.threadId || !from.turnId) throw Error("缺少临时分支位置");
+      if (threadId || options.ephemeral === undefined || options.studyBatch && !options.ephemeral || !from.threadId || !from.turnId) throw Error("缺少临时分支位置");
       const result = await this.rpc("thread/fork", {
-        ...params, threadId: from.threadId, lastTurnId: from.turnId, ephemeral: true, excludeTurns: true,
+        ...params, threadId: from.threadId, lastTurnId: from.turnId, ephemeral: options.ephemeral, excludeTurns: true,
       });
-      if (!result?.thread?.id || result.thread.id === from.threadId || result.thread.ephemeral === false)
+      if (!result?.thread?.id || result.thread.id === from.threadId || result.thread.ephemeral !== undefined && result.thread.ephemeral !== options.ephemeral)
         throw Error("临时分支未创建");
       this.loaded.set(result.thread.id, signature);
       return result.thread.id as string;
@@ -675,6 +680,7 @@ export class Codex extends EventEmitter {
       error?: string;
       activity?: ToolActivity;
       sources?: Source[];
+      contextUsage?: { tokens: number; window?: number; compactAt?: number };
       tokenUsage?: { input: number; output: number; total: number; cachedInput?: number };
     }) => void,
     signal?: AbortSignal,
@@ -741,7 +747,11 @@ export class Codex extends EventEmitter {
             if (!turnId) tokens.begin(p.tokenUsage.total);
             else if (p.turnId === turnId) {
               const tokenUsage = tokens.update(p.tokenUsage);
-              if (tokenUsage) onEvent({ tokenUsage });
+              const { last, modelContextWindow } = p.tokenUsage;
+              const count = last.inputTokens + last.outputTokens;
+              if (Number.isFinite(count) && count > 0)
+                onEvent({ tokenUsage, contextUsage: { tokens: count, window: modelContextWindow > 0 ? modelContextWindow : this.contextWindow, compactAt: this.compactAt } });
+              else if (tokenUsage) onEvent({ tokenUsage });
             }
           }
           if (

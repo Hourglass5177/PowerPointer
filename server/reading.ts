@@ -4,7 +4,8 @@ import { learningSeed } from "./learning-background.ts";
 import { randomUUID } from "node:crypto";
 import type { Store } from "./store.ts";
 import { search } from "./search.ts";
-import { captureKnowledge, captureNotes } from "./learning-context.ts";
+import { captureNotes } from "./learning-context.ts";
+import { compactTurn, explanationPressure } from "./explanation-context.ts";
 import { resolveReadingSeed } from "./knowledge-sessions.ts";
 import { discussionCheckpoint } from "./learning-nodes.ts";
 import {
@@ -40,6 +41,8 @@ export function contextText(
   });
 }
 export class ReadingService {
+  private prepared = new WeakSet<Turn>();
+  private shared = new WeakMap<Turn, { key: string; id: string }>();
   constructor(
     private store: Store,
     private execute: (t: Turn, reuse?: boolean) => Promise<void>,
@@ -75,6 +78,12 @@ export class ReadingService {
       turns: this.store.all<Turn>("readingTurn").map(t => this.store.restoreSources(t)),
     };
   }
+  /** Prepare a local fork without starting an agent or touching its rollout. */
+  prepare(t: Turn, settings: AISettings) {
+    if (t.state !== "completed" || !explanationPressure(t.contextUsage, settings)) return;
+    const boundary = this.store.explanationTurns(t.readingSessionId || t.conversationId, !!t.readingSessionId).at(-1);
+    if (boundary?.id === t.id) this.prepared.add(boundary);
+  }
   create(input: {
     id: string;
     parentId?: string;
@@ -105,32 +114,36 @@ export class ReadingService {
       : undefined;
     if (input.conversationId && !conversation && !parent)
       throw Error("原会话不存在");
-    const documentIds = parentContext?.documentIds ||
-      course?.selectedDocumentIds || [doc.id];
-    if (course && !documentIds.includes(doc.id))
-      throw Error("请先在课程来源中选中这份课件，再询问 AI");
     const guideId=parent?.selection.guideRevisionId || input.selection.guideRevisionId || (conversation?.kind==="guide" && input.selection.turnId ? this.store.turn(input.selection.turnId)?.snapshot.knowledgeRevisionId || conversation.guideRevisionId : undefined);
     const revision = guideId ? this.store.get<import("../shared/types.ts").KnowledgeRevision>("knowledge",guideId) : undefined;
     if(guideId && (!revision?.checkpoint || revision.courseId!==courseId))throw Error("所选版本不可用");
     const fromAnswer = input.selection.kind === "answer" && !!input.selection.turnId;
-    const base = parentContext?.turns || (conversation ? this.store.turnsOf(conversation.id).filter(t=>t.state==="completed") : []);
+    const base = parentContext?.turns || (conversation ? this.store.explanationTurns(conversation.id) : []);
     const boundary = fromAnswer && !parent ? base.findIndex(t => t.id === input.selection.turnId) : -1;
-    const parentTurns = parent ? this.turns(parent.id).filter(t => t.state === "completed") : [];
+    const parentTurns = parent ? this.store.explanationTurns(parent.id, true) : [];
     const parentBoundary = fromAnswer && parent ? parentTurns.findIndex(t => t.id === input.selection.turnId) : parentTurns.length - 1;
     const inherited = [
       ...(boundary >= 0 ? base.slice(0, boundary + 1) : base),
       ...parentTurns.slice(0, parentBoundary + 1),
     ];
     const origin = parent ? parentTurns[parentBoundary] : fromAnswer ? base.find(t => t.id === input.selection.turnId) : base.at(-1);
+    if (fromAnswer && !origin) throw Error("请选择已完成的回答");
+    const selected = course?.selectedDocumentIds || [doc.id];
+    const allowed = origin?.snapshot.guideScope || origin?.snapshot.documentIds;
+    const documentIds = parentContext?.documentIds ||
+      (allowed ? selected.filter(id => allowed.includes(id)) : selected);
+    if (!documentIds.includes(doc.id))
+      throw Error("请在原对话允许的资料范围内选择课件");
     const parentSeed = parent?.readingSeed || parentContext?.readingSeed;
     const readingSeed = !parent&&revision?.checkpoint
       ? conversation?.kind==="guide" ? guideDiscussionSeed(this.store,conversation,revision,inherited) : learningSeed(revision.checkpoint)
       : parent
-      ? discussionCheckpoint(this.store, { ...parent, courseId, documentId: doc.id, readingSeed: parentSeed }, this.turns(parent.id), "reading", fromAnswer ? input.selection.turnId : undefined) || parentSeed
+      ? discussionCheckpoint(this.store, { ...parent, courseId, documentId: doc.id, readingSeed: parentSeed }, parentTurns, "reading", fromAnswer ? input.selection.turnId : undefined, "explanation") || parentSeed
       : conversation
-        ? discussionCheckpoint(this.store, conversation, base, "conversation", fromAnswer ? input.selection.turnId : undefined) || conversation.readingSeed || this.root?.(courseId, doc.id) || resolveReadingSeed(this.store, courseId, doc.id)
+        ? discussionCheckpoint(this.store, conversation, base, "conversation", fromAnswer ? input.selection.turnId : undefined, "explanation") || conversation.readingSeed || this.root?.(courseId, doc.id) || resolveReadingSeed(this.store, courseId, doc.id)
         : this.root?.(courseId, doc.id) || resolveReadingSeed(this.store, courseId, doc.id);
-    const forkFrom = origin?.runtimeThreadId && origin.threadTurnId && origin.model ? { threadId: origin.runtimeThreadId, turnId: origin.threadTurnId, connectionId: origin.connectionId || "codex", model: origin.model, contextVersion: origin.contextVersion } : undefined;
+    const forkFrom = origin?.runtimeThreadId && origin.threadTurnId && origin.model && !this.prepared.has(origin)
+      ? { threadId: origin.runtimeThreadId, turnId: origin.threadTurnId, connectionId: origin.connectionId || "codex", model: origin.model, contextVersion: origin.contextVersion } : undefined;
     const context: ContextSnapshot = {
       id: randomUUID(),
       readingSeed,
@@ -139,10 +152,10 @@ export class ReadingService {
       courseId,
       documentIds: [...documentIds],
       knowledgeRevisionId:
-        parentContext?.knowledgeRevisionId || revision?.id ||
+        parentContext?.knowledgeRevisionId || revision?.id || origin?.snapshot.knowledgeRevisionId ||
         (!course?.knowledgeStale ? course?.knowledgeRevisionId : undefined),
-      turns: revision ? [] : structuredClone(inherited),
-      knowledgeSnapshot: revision ? undefined : structuredClone(parentContext?.knowledgeSnapshot || captureKnowledge(this.store, courseId, documentIds)),
+      turns: inherited.filter(t => !revision || t.answer !== revision.summary).map(t =>
+        parentContext ? compactTurn(t) : t),
       createdAt: new Date().toISOString(),
     };
     const session: ReadingSession = {
@@ -163,18 +176,23 @@ export class ReadingService {
       layout: input.layout,
       createdAt: new Date().toISOString(),
     };
-    context.notes = structuredClone(
-      parentContext?.notes || captureNotes(this.store, courseId, documentIds),
-    );
+    context.notes = parentContext?.notes || captureNotes(this.store, courseId, documentIds);
+    // Sibling windows share an immutable boundary. Settings, drafts and
+    // follow-up turns are window-local and never written to this snapshot.
+    const key = JSON.stringify([parentContext?.id, courseId, documentIds, context.knowledgeRevisionId,
+      readingSeed?.sessionId, readingSeed?.through, context.notes.map(n => [n.id, n.version])]);
+    const previous = origin && this.shared.get(origin);
+    if (previous?.key === key && this.store.get("context", previous.id)) session.contextId = previous.id;
     session.contextTitle = course?.name || context.title;
     session.sourceCount = context.documentIds.length;
     session.draft = input.selection.text
       ? `请解释“${input.selection.text}”。`
       : "请解释这个框选区域。";
     this.store.transaction(() => {
-      this.store.put("context", context);
+      if (session.contextId === context.id) this.store.put("context", context);
       this.store.put("reading", session);
     });
+    if (origin) this.shared.set(origin, { key, id: session.contextId });
     this.notify();
     return session;
   }
@@ -220,19 +238,18 @@ export class ReadingService {
         rotation: selection.rotation,
         selectedText: selection.text,
         rect: selection.rect,
-        scope: context.courseId ? "full" : "nearby",
+        scope: "nearby",
         extraPages: [],
         images: [],
         sources: [],
         selections: [selection],
         answerLength: "short",
         ...s.settings,
+        deepThinking: !!s.settings.deepThinking,
         documentIds: context.documentIds,
         courseId: context.courseId,
         knowledgeRevisionId: context.knowledgeRevisionId,
         contextSnapshotId: context.id,
-        knowledgeSnapshot: structuredClone(context.knowledgeSnapshot),
-        noteSnapshot: structuredClone(context.notes || []),
       },
     };
     this.store.put("readingTurn", t);
@@ -285,12 +302,16 @@ export class ReadingService {
     if (this.turns(id).some((t) => activeStates.includes(t.state)))
       throw Error("请等待回答完成或停止后保存");
     const now = new Date().toISOString();
+    const own = this.turns(id);
+    const deep = own.findLast(t => t.state === "completed")?.snapshot.deepThinking ?? !!s.settings.deepThinking;
+    const parent = deep || !["conversation", "reading"].includes(s.readingSeed?.level || "") ? s.readingSeed : undefined;
     const history = [
-      ...relatedTurns(context.turns, s.selection.text, 18000),
-      ...this.turns(id),
+      ...(deep ? relatedTurns(context.turns, s.selection.text) : []),
+      ...own,
     ];
     const seed: ContextSnapshot = {
       ...structuredClone(context),
+      readingSeed: parent,
       id: randomUUID(),
       turns: structuredClone(history),
       createdAt: now,
@@ -301,7 +322,7 @@ export class ReadingService {
       documentName: s.selection.documentName,
       courseId: context.courseId,
       title: s.title,
-      readingSeed: discussionCheckpoint(this.store, { ...s, courseId: context.courseId, documentId: s.selection.documentId }, this.turns(id), "reading") || structuredClone(s.readingSeed),
+      readingSeed: discussionCheckpoint(this.store, { ...s, readingSeed: parent, courseId: context.courseId, documentId: s.selection.documentId }, own, "reading") || structuredClone(parent),
       seedContextId: seed.id,
       createdAt: now,
       updatedAt: now,

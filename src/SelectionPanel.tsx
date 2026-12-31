@@ -13,7 +13,7 @@ export function SelectionPanel({request, r, reading, dismiss, onNote, onReferenc
   const [prompt, setPrompt] = useState(""), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
-  const width = Math.min(expanded ? 340 : 240, viewportWidth - 16);
+  const width = Math.min(expanded ? 340 : 294, viewportWidth - 16);
   const left = Math.max(8, Math.min(request.position.x, viewportWidth - width - 8));
   const [position, setPosition] = useState({top:56});
   const resizeInput = () => { const el=input.current; if(el){el.style.height="auto";el.style.height=`${Math.min(el.scrollHeight,84)}px`;} };

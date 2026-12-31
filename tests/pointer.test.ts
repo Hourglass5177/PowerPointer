@@ -35,6 +35,10 @@ import type {
   Turn,
 } from "../shared/types.ts";
 
+import { explanationHistory, explanationPlan, explanationPressure, explanationPrompt, openExplanation } from "../server/explanation-context.ts";
+import { LEARNING_CONTEXT_VERSION } from "../server/learning-background.ts";
+import type { AIOptions } from "../server/codex.ts";
+
 function fixture() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "pointer-test-")),
     store = new Store(dir);
@@ -152,6 +156,101 @@ function fixture() {
     },
   };
 }
+test("弹窗按末次上下文占用、容量和下一轮开销预判压缩，旧线程无读数时保留原文", () => {
+  const usage = { tokens: 78000, window: 100000 };
+  assert.equal(explanationPressure(usage, { textOnly: true, agentTools: false }), false);
+  assert.equal(explanationPressure(usage, { webSearch: true, reasoningEffort: "xhigh" }), true);
+  assert.equal(explanationPressure(usage, { capacity: { inputTokens: 82000 } }), true);
+  assert.equal(explanationPressure({ ...usage, compactAt: 80000 }, {}), true);
+  assert.equal(explanationPressure({ ...usage, tokens: 2000, compacted: true }, {}), true);
+  assert.equal(explanationPressure(undefined, {}), true);
+});
+
+test("弹窗轻量分支只恢复原始问答，兄弟窗复用，切换模式保留本窗追问", async () => {
+  const f = fixture();
+  try {
+    const settings = { model: "test-vision", connectionId: "codex" };
+    const source = f.add("解释这段\n原始问题", "原始回答 **保留格式**\n[来源](source:a)");
+    Object.assign(source, { model: settings.model, runtimeThreadId: "parent", threadTurnId: "edge",
+      contextVersion: LEARNING_CONTEXT_VERSION, contextUsage: { tokens: 95000, window: 100000 } });
+    source.snapshot.sources[0].id = "a";
+    source.snapshot.sources[0].text = "大段资料".repeat(20000);
+    source.snapshot.images = ["old.png"];
+    f.store.put("turn", source);
+    f.reading.prepare(source, settings);
+    const warm = f.store.explanationTurns(f.conversation.id);
+    assert.equal(warm[0].snapshot.sources[0].id, "a");
+    assert.doesNotMatch(JSON.stringify(warm), /大段资料/);
+    const s = f.make(), sibling = f.make();
+    assert.equal(f.store.explanationTurns(f.conversation.id), warm);
+    assert.equal(s.forkFrom, undefined);
+    assert.equal(s.contextId, sibling.contextId);
+    f.reading.close(sibling.id);
+    assert.ok(f.store.get("context", s.contextId));
+    assert.equal(s.readingSeed?.sessionId, sibling.readingSeed?.sessionId);
+    const quick = f.reading.ask(s.id, "静态作用域", randomUUID());
+    assert.equal(quick.snapshot.scope, "nearby");
+    assert.equal(quick.snapshot.deepThinking, false);
+    assert.equal(quick.snapshot.knowledgeSnapshot, undefined);
+    assert.doesNotMatch(explanationPrompt(quick, "编译", 12, true), /原始回答|大段资料/);
+    const frozen = f.store.get<ContextSnapshot>("context", s.contextId)!;
+    const start = async (turn: Turn, own: Turn[] = []) => {
+      const opts: AIOptions & { model: string } = { ...settings };
+      const calls: unknown[] = [];
+      const result = await openExplanation(f.store, { async thread(_model, id, options) {
+        calls.push([id, options?.forkFrom]); return "child";
+      } }, opts, settings, true, s, own, turn);
+      assert.equal(result.id, "child");
+      assert.deepEqual(calls, [[undefined, undefined]]);
+      return opts.portableHistory;
+    };
+    assert.deepEqual(await start(quick), []);
+    const deep = { ...quick, snapshot: { ...quick.snapshot, deepThinking: true } };
+    const expected = [{ role: "user", text: source.question }, { role: "assistant", text: source.answer }];
+    assert.deepEqual(await start(deep), expected);
+    f.add("将来的问题");
+    assert.notEqual(f.store.explanationTurns(f.conversation.id), warm);
+    const own: Turn = { ...quick, state: "completed", answer: "本窗回答" };
+    f.store.put("readingTurn", own);
+    const previous = [{ role: "user", text: own.question }, { role: "assistant", text: own.answer }];
+    assert.deepEqual(await start(deep, [own]), [...expected, ...previous]);
+    assert.deepEqual(explanationHistory(f.store, frozen, [own], false), previous);
+    assert.deepEqual(f.store.turnsOf(f.reading.promote(s.id).id).map(t => t.question), [own.question]);
+    assert.equal(f.store.turn(source.id)?.snapshot.sources[0].text, source.snapshot.sources[0].text);
+  } finally { f.close(); }
+});
+
+test("弹窗只在深度模式从固定位置分支，直接续用不重复附带历史，分支失败恢复原文", async () => {
+  const f = fixture();
+  try {
+    const source = f.add("历史问题", "历史回答");
+    const settings = { model: "test-vision", connectionId: "codex" };
+    Object.assign(source, settings, { contextVersion: LEARNING_CONTEXT_VERSION, runtimeThreadId: "parent",
+      threadTurnId: "fixed", contextUsage: { tokens: 2000, window: 100000 }, tokenUsage: { total: 500000 } });
+    f.store.put("turn", source);
+    const s = f.make();
+    const frozen = f.store.get<ContextSnapshot>("context", s.contextId)!;
+    const quick = f.reading.ask(s.id, "新问题", randomUUID());
+    assert.deepEqual(explanationPlan(s, frozen, [], quick, settings), {});
+    const deep = { ...quick, snapshot: { ...quick.snapshot, deepThinking: true } };
+    const opts: AIOptions & { model: string } = { ...settings };
+    const fork = await openExplanation(f.store, { async thread(_model, id, options) {
+      assert.equal(id, undefined); assert.equal(options?.forkFrom?.turnId, "fixed"); return "forked";
+    } }, opts, settings, true, s, [], deep);
+    assert.deepEqual(fork, { id: "forked", restored: false, resumed: false });
+    assert.equal(opts.portableHistory, undefined);
+    const current = { ...s, contextVersion: LEARNING_CONTEXT_VERSION, threadId: "child", threadDeepThinking: true };
+    const own = [{ ...source, runtimeThreadId: "child" }];
+    assert.deepEqual(explanationPlan(current, frozen, own, deep, settings), { resume: "child" });
+    assert.deepEqual(explanationPlan(current, frozen, own, quick, settings), {});
+    assert.deepEqual(explanationPlan(current, frozen, own, deep, { ...settings, model: "other" }), {});
+    await openExplanation(f.store, { async thread(_model, _id, options) {
+      if (options?.forkFrom) throw Error("missing rollout"); return "restored";
+    } }, opts, settings, true, s, [], deep);
+    assert.deepEqual(opts.portableHistory, [{ role: "user", text: source.question }, { role: "assistant", text: source.answer }]);
+  } finally { f.close(); }
+});
+
 test("课程 FTS5：同页码跨文档区分、中文分词、转义查询、未选来源拒绝", async () => {
   const f = fixture();
   let tools: ReadTools | undefined;

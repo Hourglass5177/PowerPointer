@@ -5,6 +5,7 @@ import { mkdirSync, existsSync } from "node:fs";
 import path from "node:path";
 import type { Source, Document, Conversation, Turn, LearningNote, KnowledgeRevision } from "../shared/types.ts";
 import { tokenize, search } from "./search.ts";
+import { compactTurn } from "./explanation-context.ts";
 export class Store {
   db: DatabaseSync;
   private sourceIndex?: Map<string, Source>;
@@ -135,11 +136,18 @@ export class Store {
       )
       .run(kind, obj.id, JSON.stringify(obj));
     if (kind==="turn") this.guideCache.delete(obj.id);
+    if (kind === "turn" || kind === "readingTurn") {
+      const turn = obj as unknown as Turn;
+      this.explanationCache.delete(kind + ":" + (turn.readingSessionId || turn.conversationId));
+    }
     if (this.sourceIndex) this.collectSources(obj);
     return obj;
   }
   remove(kind: string, id: string) {
     if (kind==="turn") this.guideCache.delete(id);
+    if (kind === "turn" || kind === "readingTurn")
+      for (const [key, turns] of this.explanationCache)
+        if (key.startsWith(kind + ":") && turns.some(t => t.id === id)) this.explanationCache.delete(key);
     this.db.prepare("DELETE FROM records WHERE kind=? AND id=?").run(kind, id);
   }
   transaction<T>(fn: () => T): T {
@@ -152,6 +160,7 @@ export class Store {
       return result;
     } catch (e) {
       this.guideCache.clear();
+      this.explanationCache.clear();
       this.db.exec(depth ? `ROLLBACK TO SAVEPOINT nested_${depth}; RELEASE SAVEPOINT nested_${depth}` : "ROLLBACK");
       throw e;
     } finally {
@@ -198,6 +207,30 @@ export class Store {
         .prepare("SELECT body FROM records WHERE kind='turn' AND json_extract(body,'$.conversationId')=? ORDER BY rowid")
         .all(conversationId) as { body: string }[]
     ).map((r) => this.restoreSources(JSON.parse(r.body)));
+  }
+  // A prepared boundary is shared by sibling windows. Keep only small
+  // projections in memory; a write or rollback invalidates the affected view.
+  private explanationCache = new Map<string, Turn[]>();
+  explanationTurns(id: string, reading = false): Turn[] {
+    const key = (reading ? "readingTurn:" : "turn:") + id;
+    const cached = this.explanationCache.get(key);
+    if (cached) return cached;
+    const rows = this.db.prepare("SELECT body FROM records WHERE kind=? AND json_extract(body,?)=? AND json_extract(body,'$.state')='completed' ORDER BY rowid");
+    const turns: Turn[] = [];
+    for (const row of rows.iterate(reading ? "readingTurn" : "turn", reading ? "$.readingSessionId" : "$.conversationId", id)) {
+      const turn = compactTurn(JSON.parse(row.body as string));
+      const previous = turns.at(-1);
+      if (previous?.contextUsage?.compacted && previous.runtimeThreadId === turn.runtimeThreadId && turn.contextUsage)
+        turn.contextUsage.compacted = true;
+      turns.push(turn);
+    }
+    if (this.explanationCache.size >= 8) this.explanationCache.delete(this.explanationCache.keys().next().value!);
+    this.explanationCache.set(key, turns);
+    return turns;
+  }
+  nearbyPages(doc: string, page: number) {
+    return this.db.prepare("SELECT page,text FROM pages WHERE doc=? AND page BETWEEN ? AND ? ORDER BY page")
+      .all(doc, page - 2, page + 2) as { page: number; text: string }[];
   }
   pages(doc: string) {
     return this.db

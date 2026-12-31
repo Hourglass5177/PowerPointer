@@ -150,7 +150,7 @@ export function useReadingWindows(r: Reader) {
     if (!r.requireAI()) return;
     const selected = selectedModel(r.models, options.settings, defaultConnection);
     if (!selected) throw Error("记忆的模型当前不可用，请先选择模型。");
-    const frozenSettings = initialRequests.current.get(options.requestId)?.settings || {...options.settings, connectionId: selected.connectionId || "codex", model: selected.model,
+    const frozenSettings = initialRequests.current.get(options.requestId)?.settings || {...options.settings, deepThinking: !!options.settings.deepThinking, connectionId: selected.connectionId || "codex", model: selected.model,
       reasoningEffort: options.settings.reasoningEffort || defaultEffort(selected), assistantId:options.settings.assistantId || "explain", textOnly: options.settings.textOnly ?? false, webSearch: options.settings.webSearch ?? false, agentTools: options.settings.agentTools ?? true};
     rememberExplanation(frozenSettings);
     const id = options.requestId,

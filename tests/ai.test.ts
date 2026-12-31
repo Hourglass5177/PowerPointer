@@ -61,6 +61,30 @@ test("解释窗工具检索创建时冻结的讨论，并可查阅用户附加�
   } finally { await f.close(); }
 });
 
+test("普通弹窗可按需查阅总览和远页，隔离原对话与范围外资料", async () => {
+  const f = fixture();
+  const run = { ...task(f), courseId: randomUUID() }, id = randomUUID();
+  const options = { scope: "full" as const, overviewId: id, history: false };
+  const tools = new ResearchTools(run, f.external, f.artifacts, () => {}, undefined, options);
+  try {
+    const revision = { id, courseId: run.courseId, state: "completed", documentIds: [f.doc.id],
+      summary: "微分的定义\n\n积分与面积 [第3页](source:page3)",
+      frameworkSources: [{ id: "page3", documentId: f.doc.id, page: 3, text: "整页材料" }] };
+    f.store.put("knowledge", revision);
+    const call = (name: string, args: Record<string, unknown> = {}) => tools.call(name, args, randomUUID(), new AbortController().signal);
+    await assert.rejects(call("search_history", { query: "旧对话" }), /授权/);
+    const overview = await call("read_course_overview", { query: "面积" });
+    assert.match(overview.text, /积分与面积/);
+    assert.doesNotMatch(overview.text, /微分|整页材料/);
+    assert.equal(overview.sources?.[0].id, "page3");
+    assert.match((await call("read_materials", { requests: [{ documentId: f.doc.id, pages: [3] }] })).text, /积分用于求面积/);
+    f.store.put("knowledge", { ...revision, documentIds: [...revision.documentIds, "b".repeat(64)] });
+    await assert.rejects(call("read_course_overview"), /范围/);
+    f.store.put("knowledge", { ...revision, courseId: randomUUID() });
+    await assert.rejects(call("read_course_overview"), /范围/);
+  } finally { tools.close(); await f.close(); }
+});
+
 test("原生接口的工具过程显示中文名称和来源数量，不显示内部标识或原始结果", async () => {
   const calls = [{ id: "c1", name: "read_web", arguments: {} }, { id: "c2", name: "external_abc", arguments: {} }, { id: "c3", name: "broken", arguments: {} }];
   const s = await server((body, _q, res) => { if (body.messages.some((m: any) => m.role === "tool")) chat(res, "完成"); else chat(res, "", calls); });

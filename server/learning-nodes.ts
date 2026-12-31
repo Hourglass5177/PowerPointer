@@ -59,19 +59,21 @@ export function guidanceRecap(store: Store, seed?: ReadingSeed) {
 }
 
 /** Immutable snapshot of the completed prefix. This is shared by nested windows and branches. */
-export function discussionCheckpoint(store: Store, input: { id: string; title: string; courseId?: string; documentId: string; readingSeed?: ReadingSeed; threadId?: string; contextVersion?: string }, turns: Turn[], level: "conversation" | "reading", throughId?: string): ReadingSeed | undefined {
+export function discussionCheckpoint(store: Store, input: { id: string; title: string; courseId?: string; documentId: string; readingSeed?: ReadingSeed; threadId?: string; contextVersion?: string }, turns: Turn[], level: "conversation" | "reading", throughId?: string, purpose: "full" | "explanation" = "full"): ReadingSeed | undefined {
   const boundary = throughId ? turns.findIndex(t => t.id === throughId) : turns.length - 1;
   if (throughId && boundary < 0) throw Error("分支起点不存在");
   const prefix = turns.slice(0, boundary + 1).filter(t => t.state === "completed" && !(input.readingSeed?.level && ["conversation", "reading"].includes(input.readingSeed.level) && t.originTurnId && !t.requestId));
   const last = prefix.at(-1);
   if (!last) return structuredClone(input.readingSeed);
-  const key = `boundary:${hash([level, input.id, last.id, input.readingSeed?.sessionId, input.readingSeed?.through])}`;
-  const found = store.all<KnowledgeReadSession>("knowledgeSession").find(s => s.cacheKey === key);
-  if (found?.checkpoint) return structuredClone(found.checkpoint);
+  const boundaryId = hash([level, input.id, last.id, input.readingSeed?.sessionId, input.readingSeed?.through]);
+  // A lightweight window must never replace the evidence for a regular branch.
+  const key = purpose === "explanation" ? `explanation:${boundaryId}:${hash(prefix.map(t => [t.id, t.question, t.answer]))}` : `boundary:${boundaryId}`;
+  const found = store.db.prepare("SELECT json_extract(body,'$.checkpoint') AS seed FROM records WHERE kind='knowledgeSession' AND json_extract(body,'$.cacheKey')=? LIMIT 1").get(key);
+  if (typeof found?.seed === "string") return JSON.parse(found.seed) as ReadingSeed;
   const settings = { model: last.model, connectionId: last.connectionId || "codex" };
   const node = createReadingSession(store, input.courseId || "", input.readingSeed?.documentIds || last.snapshot.documentIds || [input.documentId], settings, input.title, input.readingSeed?.total || 0, input.documentId, input.readingSeed);
   node.level = level; node.ownerId = input.id; node.cacheKey = key;
-  node.turns = prefix.map(t => ({ id: t.id, key: t.id, prompt: `${t.question}\n选区：${t.snapshot.guideQuote || t.snapshot.selectedText || ""}`, answer: t.answer, images: [...t.snapshot.images], sources: [...t.snapshot.sources, ...(t.toolSources || [])], pages: [], runtimeTurnId: t.threadTurnId, state: "completed" }));
+  node.turns = prefix.map(t => ({ id: t.id, key: t.id, prompt: purpose === "explanation" ? t.question : `${t.question}\n选区：${t.snapshot.guideQuote || t.snapshot.selectedText || ""}`, answer: t.answer, images: [...t.snapshot.images], sources: [...t.snapshot.sources, ...(t.toolSources || [])], pages: [], runtimeTurnId: t.threadTurnId, state: "completed" }));
   node.threadId = last.runtimeThreadId || input.threadId;
   node.checkpoint = { ...checkpoint(node, node.threadId && last.threadTurnId ? "fork" : "context", input.readingSeed?.completed || 0), contextVersion: last.contextVersion || input.contextVersion };
   store.put("knowledgeSession", node);

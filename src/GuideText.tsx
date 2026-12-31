@@ -125,6 +125,7 @@ export function GuideText({ id, revision, turn, reader: r, attach }: TextProps) 
   const map = useMemo(() => sourceMap(revision, turn), [revision, turn?.snapshot.sources, turn?.toolSources]);
   const show = (text: string, x: number, y: number) => {
     const documentId =
+      turn?.snapshot.guideScope?.find(doc => r.course?.selectedDocumentIds.includes(doc)) ||
       r.course?.selectedDocumentIds.find((doc) => r.documents.some((d) => d.id === doc)) ||
       turn?.snapshot.documentId ||
       revision?.documentIds[0];

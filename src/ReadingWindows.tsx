@@ -378,7 +378,7 @@ function Window({
               </>
             )}
           </div>
-          <ReadingSeedLabel seed={s.readingSeed} />
+          {s.settings.deepThinking && <ReadingSeedLabel seed={s.readingSeed} />}
           {options && (
             <div className="reading-options">
               {" "}
@@ -386,7 +386,7 @@ function Window({
                 {s.contextTitle
                   ? `${s.contextTitle} · ${s.sourceCount} 份来源 · `
                   : ""}
-                背景已冻结 ·{" "}
+                {s.settings.deepThinking ? "深度思考" : s.selection.guideRevisionId ? "仅选区" : "选区和附近页"} ·{" "}
                 {model?.displayName || s.settings.model || "默认模型"}
                 {s.settings.webSearch ? " · 联网" : ""}
               </div>

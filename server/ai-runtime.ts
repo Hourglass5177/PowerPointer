@@ -131,7 +131,7 @@ class NativeWorker implements AIWorker {
         if (!state.pending.length) {
         const r = await invokeProvider(this.connection, await this.config.vault.get(this.connection.id), { policy: this.settings.execution, capacity: this.settings.capacity, onRequest: budget.request, archive: archive.save, onProgress: detail => onEvent({ phase: "thinking", activity: { id: "context-processing", kind: "course", title: "整理上下文", detail, state: "running" } }), model: options.model || this.settings.model!, system: `${options.instructions || instructions}\n助手要求：${assistant.prompt}\n表达偏好：${assistant.style}\n只能使用本轮提供的工具。没有网络工具时不能声称已经搜索。`, messages, tools: specs, effort: options.effort, signal, onText: value => onEvent({ text: answer + value }) });
         answer += r.text;
-        if (r.usage) { total.input += r.usage.input; total.output += r.usage.output; total.total += r.usage.total; onEvent({ tokenUsage: { ...total } }); }
+        if (r.usage) { total.input += r.usage.input; total.output += r.usage.output; total.total += r.usage.total; onEvent({ tokenUsage: { ...total }, contextUsage: { tokens: r.usage.input + r.usage.output, window: this.settings.capacity?.contextTokens } }); }
         messages.push({ role: "assistant", text: r.text, toolCalls: r.toolCalls.length ? r.toolCalls : undefined, providerData: r.providerData });
         state.answer = answer; state.pending = [...r.toolCalls]; persist();
         if (!r.toolCalls.length) { this.config.store.remove("nativeContinuation", checkpointId); return { text: answer, status: "completed", turnId: "" }; }
