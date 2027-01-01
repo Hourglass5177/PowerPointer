@@ -25,7 +25,8 @@ import { changed, requireScope, StudyBooks, type StudyBook } from "./study-books
 import { retryAI } from "./ai-retry.ts";
 import { studyContext, studySource, type StudyAnchor } from "./study-context.ts";
 import { StudySession } from "./study-session.ts";
-import { examIndex, examEvidence, type ExamIndex } from "./study-exams.ts";
+import { examIndex } from "./study-exams.ts";
+import { StudyExamReader } from "./study-exam-reader.ts";
 
 export type StudyOptions = {
   useExams?: boolean;
@@ -37,6 +38,7 @@ export type StudyOptions = {
   independent?: boolean;
 };
 interface Job extends StudyOptions {
+  examReads?: { revision: string; pages: string[] };
   basedOn?: Record<string, string>;
   planned?: boolean;
   anchor?: StudyAnchor;
@@ -80,6 +82,7 @@ export class StudyTasks {
     private generate: Runner,
     private resolve: (settings: AISettings) => Promise<AISettings>,
     private index = materialIndex,
+    private renderExam?: (documentId: string, page: number) => Promise<string>,
   ) {
     this.books = new StudyBooks(store);
     for (const j of store.all<Job>("studyJob"))
@@ -135,6 +138,7 @@ export class StudyTasks {
       snapshot: book?.snapshot,
       archives: book?.archives,
       useExams: job?.useExams ?? book?.useExams,
+      examUse: book?.examUse,
       missing: book?.missing || [],
       request: job?.request ?? book?.request,
       origin: book?.origin,
@@ -286,16 +290,38 @@ export class StudyTasks {
         : plan(j.pages);
       this.publish(j);
     }
+    const papers = j.useExams === false ? undefined : examIndex(this.store, j.scope);
+    if (j.examReads?.revision !== papers?.revision) j.examReads = undefined;
+    j.progress.examPapers = papers?.papers;
+    j.progress.examPagesRead = j.examReads?.pages.length;
+    const exams =
+      papers &&
+      new StudyExamReader(
+        this.store,
+        j.scope.courseId!,
+        papers,
+        (stage, pages) => {
+          j.examReads = { revision: papers.revision, pages: [...pages] };
+          j.progress.examPagesRead = pages.size;
+          show(stage);
+        },
+        settings.textOnly ? undefined : this.renderExam,
+        j.examReads?.pages,
+      );
     const session =
-      context &&
-      new StudySession(context, (mode) => {
-        j.progress.origin = { title: j.anchor!.title, current: j.anchor!.current, mode };
-        show(mode === "fork" ? "已接续课件对话" : "已匹配相关讲解");
-      });
+      context || (settings.agentTools && exams)
+        ? new StudySession(
+            context,
+            (mode) => {
+              if (!j.anchor) return;
+              j.progress.origin = { title: j.anchor.title, current: j.anchor.current, mode };
+              show(mode === "fork" ? "已接续课件对话" : "已匹配相关讲解");
+            },
+            exams,
+          )
+        : undefined;
     if (!context) j.progress.origin = undefined;
     try {
-      const exams = j.useExams === false ? undefined : examIndex(this.store, j.scope);
-      j.progress.examPapers = exams?.papers;
       await this.generateBatches(j, signal, texts, details, parts, show, session, exams);
     } finally {
       await session?.close();
@@ -309,7 +335,7 @@ export class StudyTasks {
     parts: StudyView["parts"],
     show: (message: string) => void,
     session?: StudySession,
-    exams?: ExamIndex,
+    exams?: StudyExamReader,
   ) {
     const {
       settings,
@@ -345,12 +371,10 @@ export class StudyTasks {
         batch.result = [];
         batch.missing = pages.filter((p) => details.get(p)?.visual);
       } else {
-        const evidence =
-          exams &&
-          examEvidence(
-            exams,
-            [title, ...slices.map((s) => texts.get(s.page)?.slice(s.start, s.end))].join("\n"),
-          );
+        const evidence = exams?.evidence(
+          [title, ...slices.map((s) => texts.get(s.page)?.slice(s.start, s.end))].join("\n"),
+          !!settings.agentTools,
+        );
         const prompt = (materials?: string) =>
           studyPrompt(batch, texts, j.request, title, tail, materials, evidence);
         const activity = (stage: string) => show(stage + " · " + group);
@@ -366,7 +390,7 @@ export class StudyTasks {
                 prompt: prompt(),
                 study: session && {
                   session,
-                  batch: j.supplement ? { ...batch, supply: true } : batch,
+                  batch: j.supplement || !session.hasContext ? { ...batch, supply: true } : batch,
                   texts,
                   prompt,
                 },
@@ -416,6 +440,7 @@ export class StudyTasks {
           j.pending = false;
           activity("校对页码");
           const parsed = parseStudy(answer.text, slices);
+          if (exams) for (const part of parsed.result) part.text = exams.format(part.text);
           // A heading alone cannot prove that a requested scan was actually read.
           batch.result = parsed.result.filter(
             (part) => !part.pages.every((page) => answer.unread?.includes(page)),
@@ -512,6 +537,9 @@ export class StudyTasks {
       book.settings = j.settings;
       book.request = j.request;
       book.useExams = j.useExams;
+      book.examUse = j.progress.examPapers
+        ? { papers: j.progress.examPapers, pages: j.progress.examPagesRead || 0 }
+        : undefined;
       book.origin = j.progress.origin;
       book.tokens = j.progress.tokens;
       book.elapsed = elapsed(j.progress);

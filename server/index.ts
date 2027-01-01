@@ -337,7 +337,7 @@ async function generateLearningContent(
       // Ordinary chat expects inline source: links. Notes use checked per-section page numbers.
       if (taskKind === "notes") {
         resolved.settings.assistantSnapshot = {
-          ...aiConfig.assistant(), prompt: "仅整理本批课件。", style: "简明、准确，适合手抄。", tools: [],
+          ...aiConfig.assistant(), prompt: "正文以本批课件为准，试题仅用于核对考法、考频和例题。", style: "简明、准确，适合手抄。", tools: [],
         };
       }
       connectionId = resolved.connection.id;
@@ -443,6 +443,9 @@ const study=new StudyTasks(store,notifyStudy,input=>generateLearningContent(inpu
   const {settings,model,connection}=await aiConfig.resolve(input);
   const tools = connection.protocol === "codex" ? model.capabilities?.tools !== false : model.capabilities?.tools === true;
   return {...settings,textOnly:model.capabilities?.vision!==true,agentTools:tools,webSearch:false};
+}, undefined, async (id, page) => {
+  const data = await render(pdfPath(mustDoc(id).id), page, 0, undefined, 1600);
+  return "data:image/png;base64," + data.toString("base64");
 });
 studyRoutes(app,study,notifyStudy);
 app.delete("/api/documents/:id",(req,res,next)=>{

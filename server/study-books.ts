@@ -11,11 +11,13 @@ import {
   type StudyPart,
   type StudyClip,
   type StudyVersion,
+  type StudyView,
   type StudyArchive,
 } from "../shared/study-notes.ts";
 import type { Store } from "./store.ts";
 
 export interface StudyBook extends StudyScope {
+  examUse?: StudyView["examUse"];
   snapshot?: string;
   archives?: StudyArchive[];
   useExams?: boolean;

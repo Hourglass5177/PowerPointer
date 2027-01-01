@@ -53,7 +53,11 @@ function Progress({ p }: { p: StudyProgress }) {
         <small>{clock(p.elapsed + Math.max(0, p.started ? now - p.started : 0))}</small>
       </div>
       <Origin origin={p.origin} />
-      {!!p.examPapers && <small>已连接课程总览 · {p.examPapers} 份试卷</small>}
+      {!!p.examPapers && (
+        <small>
+          试题索引 {p.examPapers} 份{p.examPagesRead ? " · 本次已查原卷 " + p.examPagesRead + " 页" : ""}
+        </small>
+      )}
       {live?.sentAt && (
         <div className="study-stream">
           <div>
@@ -416,7 +420,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
         </label>
       )}
       {exams && (
-        <label className="study-reuse" title="结合本批知识点匹配总览的试题索引，按试卷去重。">
+        <label className="study-reuse" title="匹配总览试题，按试卷去重统计考频。支持工具的模型可检索题库、核对原卷。">
           <input type="checkbox" checked={useExams} onChange={(e) => setExamPreference(e.target.checked)} />
           <span>参考总览试题</span>
           <small>
@@ -686,6 +690,11 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
                       )}
                     </div>
                     {!p && <Origin origin={view.origin} />}
+                    {!p && view.examUse && (
+                      <small className="study-origin">
+                        上次整理 · 索引覆盖 {view.examUse.papers} 份试卷 · 查阅原卷 {view.examUse.pages} 页
+                      </small>
+                    )}
                     {!!view.missing.length && !p && (
                       <div className="study-warning">
                         第 {pageRanges(view.missing)} 页待核对{" "}

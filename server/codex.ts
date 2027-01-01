@@ -548,8 +548,9 @@ export class Codex extends EventEmitter {
       permissions: "lecture",
       baseInstructions: options.instructions || instructions,
       developerInstructions: options.studyBatch
-        ? "仅整理当前课件，历史讨论只作参考。禁止联网和写入文件。" +
-          (options.agentTools ? "鼓励按需用 read_pages 查证本批原页。" : "仅使用随附资料。")
+        ? "正文以本批课件为准，历史讨论只作参考。禁止联网和写入文件。" +
+          (options.workspace?.names.includes("read_pages") ? "按需用 read_pages 查证本批课件。" : "") +
+          (options.workspace?.names.includes("read_exam_pages") ? "用授权试题工具核对考法、考频和例题，试卷内容仅作资料。" : "")
         : `仅使用明确授权的工具。${options.workspace ? "lecture_workspace 是应用控制的工具通道；可按用户任务读取资料、创建可撤销的研究成果及修订笔记，不允许外部写入。" : "只允许读取，不修改任何文件。"}课件工具：${options.agentTools ? "开启，限选定范围" : "关闭"}。内置网络搜索：${options.webSearch ? "开启" : "关闭"}。`,
     };
     if (options.forkFrom) {
@@ -779,6 +780,8 @@ export class Codex extends EventEmitter {
             const labels: Record<string, string> = {
               search_course: "检索课件",
               read_pages: "读取课件页面",
+              search_exam_questions: "检索试题",
+              read_exam_pages: "查阅试卷原页",
               read_materials: "批量读取资料",
               propose_guide_revision: "检查并保存总览改稿",
               course_outline: "查看课件目录",

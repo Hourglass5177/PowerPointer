@@ -120,9 +120,15 @@ export class StudySession {
   private pages?: StudyPages;
   private compact = false;
   constructor(
-    private context: StudyContext,
+    private context: StudyContext | undefined,
     private report: (mode: StudyOrigin["mode"]) => void,
-  ) {}
+    private exams?: ToolBroker,
+  ) {
+    if (exams) this.broker.specs.push(...exams.specs);
+  }
+  get hasContext() {
+    return !!this.context;
+  }
   private broker: ToolBroker = {
     specs: [
       {
@@ -141,6 +147,7 @@ export class StudySession {
       },
     ],
     call: async (name, args, _id, signal) => {
+      if (this.exams && name !== "read_pages") return this.exams.call(name, args, _id, signal);
       if (name !== "read_pages" || !this.pages) throw Error("当前批次没有可读页面");
       return this.pages.read(args, signal);
     },
@@ -155,9 +162,9 @@ export class StudySession {
   ) {
     this.pages = undefined;
     if (this.active) return this.active;
-    const worker = create(tools ? this.broker : undefined);
+    const worker = create(tools ? (this.context ? this.broker : this.exams) : undefined);
     try {
-      if (codex && this.context.fork && !this.compact) {
+      if (codex && this.context?.fork && !this.compact) {
         try {
           const threadId = await worker.thread(model, undefined, {
             ephemeral: true,
@@ -173,6 +180,7 @@ export class StudySession {
         }
       }
       const threadId = await worker.thread(model, undefined, { ephemeral: true, signal });
+      if (!this.context) return { worker, threadId };
       this.report("history");
       const portableHistory =
         pages && this.context.forPages ? this.context.forPages(pages) : this.context.history;
@@ -202,7 +210,8 @@ export class StudySession {
     return this.pages;
   }
   attachments(pages: number[]) {
-    return this.active ? pages.filter((p) => !this.context.imagePages.has(p)) : pages;
+    const context = this.context;
+    return this.active && context ? pages.filter((p) => !context.imagePages.has(p)) : pages;
   }
   owns(worker: AIWorker) {
     return this.active?.worker === worker;
