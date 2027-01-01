@@ -23,7 +23,6 @@ const read = z
 // Only the current course's indexed papers have a P-number. No file names,
 // arbitrary document IDs or page numbers from the lecture are accepted here.
 export class StudyExamReader implements ToolBroker {
-  private shown = new Set<string>();
   private opened: Set<string>;
   constructor(
     private store: Store,
@@ -65,7 +64,8 @@ export class StudyExamReader implements ToolBroker {
       },
     },
   ];
-  private checkScope() {
+  checkScope() {
+    if (this.index.incomplete) throw Error("部分试卷的索引不完整，请先补齐课程总览中的试题");
     const c = this.store.get<Course>("course", this.courseId);
     if (
       !c ||
@@ -80,11 +80,10 @@ export class StudyExamReader implements ToolBroker {
   }
   evidence(text: string, tools: boolean) {
     this.checkScope();
-    this.shown.clear();
-    return examEvidence(this.index, text, this.shown, tools);
+    return examEvidence(this.index, text, tools);
   }
   format(text: string) {
-    return formatExamMarks(this.index, text, this.shown);
+    return formatExamMarks(this.index, text);
   }
   async call(name: string, args: Record<string, unknown>, _id: string, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -92,7 +91,7 @@ export class StudyExamReader implements ToolBroker {
     if (name === "search_exam_questions") {
       const { terms, offset } = search.parse(args);
       this.activity("检索试题 · " + terms.join("、").slice(0, 40), this.opened);
-      return { text: searchExamQuestions(this.index, terms, offset, this.shown) };
+      return { text: searchExamQuestions(this.index, terms, offset) };
     }
     if (name !== "read_exam_pages") throw Error("未授权的笔记工具");
     const query = read.parse(args);
@@ -121,7 +120,6 @@ export class StudyExamReader implements ToolBroker {
     for (const row of rows) {
       if (!row.文字 && !row.有原图) continue;
       this.opened.add(row.原页);
-      for (const id of Object.keys(row.题号)) this.shown.add(id);
     }
     this.activity("已查原卷 " + this.opened.size + " 页", this.opened);
     return { text: JSON.stringify(rows), images };

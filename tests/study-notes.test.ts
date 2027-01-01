@@ -618,12 +618,14 @@ test("published exam questions are scoped to selected papers, counted once per p
   store.page(scope.documentId, 1, "GBN 协议");
   tasks.start(deck, { ...options, request: "", independent: true });
   await turn();
-  assert.match(inputs[0], /2\/3/);
+  assert.match(inputs[0], /共 3 份，4 条/);
+  assert.match(inputs[0], /其他主题/);
+  assert.match(inputs[0], /每卷填一个.*确认全卷未考才填 0/);
   assert.match(inputs[0], /推理题 · 4 分 · 根据累计确认推导窗口下界/);
   assert.match(inputs[0], /常考、高分.*低频次要项略记/);
   assert.match(inputs[0], /直接设问或解题必用/);
   assert.match(inputs[0], /考频 x\/y.*同卷只计一次/);
-  assert.doesNotMatch(inputs[0], /其他主题|试卷p4|试卷p5|12 分|考频待核对/);
+  assert.doesNotMatch(inputs[0], /试卷p4|试卷p5|12 分|考频待核对/);
   store.put("course", { ...course, knowledgeStale: true });
   assert.equal(examIndex(store, deck), undefined);
   assert.equal(examIndex(store, scope), undefined);
@@ -695,17 +697,21 @@ test("exam tools search beyond the batch, read selected originals and only count
   );
   const prompt = reader.evidence("域名解析服务（DNS）", true);
   assert.match(prompt, /Q1/);
-  assert.doesNotMatch(prompt, /Q3/);
-  assert.equal(reader.format("★★★☆☆〔考题:Q3〕"), "★★★☆☆");
+  assert.match(prompt, /Q3.*访问网页/);
+  assert.match(prompt, /P3 paper-c/);
+  assert.equal(reader.format("★★★☆☆〔考题:Q3〕"), undefined);
   const call = (name: string, args: Record<string, unknown>) =>
     reader.call(name, args, "test", new AbortController().signal);
   const hits = JSON.parse((await call("search_exam_questions", { terms: ["DNS"] })).text);
   assert.equal(hits.总数, 3);
   assert.match(hits.题目[2].at(-1), /列出包括 DNS/);
   assert.equal(pages, 0);
-  assert.equal(reader.format("★★★★☆ 〔考题：Q1，Q2，Q3〕"), "★★★★☆ 考频 2/3（paper-a 二(1)；paper-b 八）");
-  assert.equal(reader.format("★★★★☆〔考题:Q1,Q999〕"), "★★★★☆");
-  assert.doesNotMatch(reader.format("★★★★☆ 考频 3/3"), /考频/);
+  assert.equal(reader.format("★★★★☆ 〔考题：Q1，Q3，0〕"), "★★★★☆　考频 2/3（paper-a 二(1)；paper-b 八）");
+  assert.equal(reader.format("★☆☆☆☆ 〔考题:0,0,0〕"), "★☆☆☆☆　考频 0/3");
+  for (const raw of ["Q1,Q999,0", "Q1,Q2,Q3", "0,Q1,0", "Q1,,0", "0,0", "Q1,Q3,?", "0,0,0,0"])
+    assert.equal(reader.format("★★★★☆〔考题:" + raw + "〕"), undefined);
+  assert.equal(reader.format("★★★★☆ 考频 3/3"), undefined);
+  assert.equal(reader.format("★★★★☆"), undefined);
   const original = await call("read_exam_pages", { pages: ["P2:1", "P2:1", "P1:2"] });
   assert.match(original.text, /原题文字 paper-b/);
   assert.deepEqual(JSON.parse(original.text)[0].题号, { Q3: "八" });
@@ -716,7 +722,7 @@ test("exam tools search beyond the batch, read selected originals and only count
   for (const key of ["P2:3", "P4:1", "P0:2", deck.documentId + ":1"])
     await assert.rejects(call("read_exam_pages", { pages: [key] }));
   reader.evidence("另一个主题", true);
-  assert.equal(reader.format("〔考题:Q3〕"), "");
+  assert.equal(reader.format("〔考题:Q3〕"), undefined);
   store.put("course", { ...course, selectedDocumentIds: [deck.documentId] });
   await assert.rejects(call("read_exam_pages", { pages: ["P1:1"] }), /试卷范围/);
   await assert.rejects(call("search_exam_questions", { terms: ["DNS"] }), /试卷范围/);
@@ -733,8 +739,8 @@ test("compound labels and equivalent acronyms supply cross-paper candidates, inc
   const reader = new StudyExamReader(store, course.id, examIndex(store, deck)!, () => {});
   const evidence = reader.evidence("以太网交换机互联 以太网交换机转发 HTTP 连接方式", false);
   assert.doesNotMatch(evidence, /read_exam_pages|search_exam_questions/);
-  assert.match(reader.format("〔考题:Q1,Q3〕"), /考频 2\/3/);
-  assert.match(reader.format("〔考题:Q2,Q4〕"), /考频 2\/3/);
+  assert.match(reader.format("★★★☆☆ 〔考题:Q1,Q3,0〕")!, /考频 2\/3/);
+  assert.match(reader.format("★★★☆☆ 〔考题:Q2,0,Q4〕")!, /考频 2\/3/);
 });
 
 for (const independent of [true, false]) {
@@ -763,7 +769,7 @@ for (const independent of [true, false]) {
       );
       names = broker!.specs.map((s) => s.name);
       await broker!.call("read_exam_pages", { pages: ["P2:1"] }, "test", signal);
-      return { text: "## 解析 [1]\n### 一、DNS\n★★★★☆ 〔考题:Q1,Q2,Q3〕\n域名解析" };
+      return { text: "## 解析 [1]\n### 一、DNS\n★★★★☆ 〔考题:Q1,Q3,0〕\n域名解析" };
     });
     tasks.start(deck, { ...options, independent, settings: { model: "demo", agentTools: true } });
     await turn();
@@ -774,11 +780,73 @@ for (const independent of [true, false]) {
     ]);
     assert.match(inputs[0], /search_exam_questions.*read_exam_pages/);
     const view = tasks.view(deck);
-    assert.deepEqual(view.examUse, { papers: 3, pages: 1 });
+    assert.deepEqual(view.examUse, { papers: 3, pages: 1, topics: 1 });
     assert.match(view.parts[0].text, /考频 2\/3/);
     assert.doesNotMatch(view.parts[0].text, /〔考题/);
   });
 }
+
+test("only missing topics are corrected, with explicit zeroes and no replay on resume", async (t) => {
+  const { tasks, deck, reply, inputs, open } = examFixture(t);
+  reply(async ({ images }) => {
+    if (inputs.length === 1)
+      return {
+        text: "## 解析 [1]\n### 一、DNS\n★★★★★ 〔考题:Q1,Q3,0〕\n保留原稿\n\n### 二、缓存\n★★★☆☆\n冗长示例",
+      };
+    assert.deepEqual(images, []);
+    return {
+      text:
+        "## 补核1 [1]\n### 二、缓存\n★☆☆☆☆ 〔考题:" +
+        (inputs.length === 2 ? "0,0" : "0,0,0") +
+        "〕\n精简定义",
+    };
+  });
+  tasks.start(deck, options);
+  await turn();
+  const paused = tasks.view(deck);
+  assert.equal(paused.progress?.state, "failed");
+  assert.match(paused.progress!.message, /1 个知识点/);
+  assert.equal(paused.parts.length, 0);
+  assert.equal(inputs.length, 2);
+  tasks.close();
+  const resumed = open();
+  resumed.action(deck, paused.progress!.id, "continue");
+  await turn();
+  assert.equal(inputs.length, 3);
+  for (const p of inputs.slice(1)) {
+    assert.doesNotMatch(p, /保留原稿/);
+    assert.match(p, /冗长示例/);
+  }
+  const view = resumed.view(deck);
+  assert.equal(view.examUse?.topics, 2);
+  assert.match(view.parts[0].text, /★★★★★　考频 2\/3.*\n保留原稿/);
+  assert.match(view.parts[0].text, /★☆☆☆☆　考频 0\/3\n精简定义/);
+  assert.doesNotMatch(view.parts[0].text, /冗长示例|〔考题/);
+  resumed.close();
+});
+
+test("question scope is checked again before publishing a draft", async (t) => {
+  const { tasks, store, deck, course, reply } = examFixture(t);
+  reply(async () => {
+    store.put("course", { ...course, knowledgeStale: true });
+    return { text: "## 解析 [1]\n### 一、DNS\n★☆☆☆☆ 〔考题:0,0,0〕\n域名解析" };
+  });
+  tasks.start(deck, options);
+  await turn();
+  assert.match(tasks.view(deck).progress!.message, /试卷范围/);
+  assert.deepEqual(tasks.view(deck).parts, []);
+});
+
+test("an incomplete paper blocks zero counts, and shortened questions keep whole numbers", (t) => {
+  const { store, deck, course } = examFixture(t);
+  const guide = store.get<{ id: string; questions: { task: string }[] }>("knowledge", "guide")!;
+  guide.questions[0].task = "背景".repeat(100) + "700" + "字".repeat(159);
+  store.put("knowledge", guide);
+  const reader = () => new StudyExamReader(store, course.id, examIndex(store, deck)!, () => {});
+  assert.match(reader().evidence("", true), /…700字/);
+  store.put("knowledge", { ...guide, coverage: [{ documentId: "paper-b", indexed: 1, total: 2 }] });
+  assert.throws(() => reader().evidence("", true), /索引不完整/);
+});
 
 test("turning off the question index also disables the original paper reader", async (t) => {
   const { tasks, reply, deck, inputs } = examFixture(t);

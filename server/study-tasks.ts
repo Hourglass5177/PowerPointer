@@ -27,6 +27,7 @@ import { studyContext, studySource, type StudyAnchor } from "./study-context.ts"
 import { StudySession } from "./study-session.ts";
 import { examIndex } from "./study-exams.ts";
 import { StudyExamReader } from "./study-exam-reader.ts";
+import { checkExamDraft } from "./study-exam-review.ts";
 
 export type StudyOptions = {
   useExams?: boolean;
@@ -38,7 +39,7 @@ export type StudyOptions = {
   independent?: boolean;
 };
 interface Job extends StudyOptions {
-  examReads?: { revision: string; pages: string[] };
+  examReads?: { revision: string; pages: string[]; paperIds?: string[] };
   basedOn?: Record<string, string>;
   planned?: boolean;
   anchor?: StudyAnchor;
@@ -208,7 +209,9 @@ export class StudyTasks {
       .catch((error) => {
         if (this.closed || this.running.get(j.id)?.job !== j) return;
         j.progress.state = controller.signal.aborted ? "paused" : "failed";
-        j.progress.message = controller.signal.aborted ? "整理已停止，已完成的部分可以继续阅读" : issue(error);
+        j.progress.message = controller.signal.aborted
+          ? "整理已停止，已完成的部分可以继续阅读"
+          : issue(error);
         if (j.pending) j.progress.message += "。本批结果未确认，重试可能产生额外用量。";
       })
       .finally(() => {
@@ -230,6 +233,16 @@ export class StudyTasks {
     j.progress.missing = missing;
     for (const p of missing) waiting.add(p);
     j.progress.completed = j.pages.filter((p) => !waiting.has(p)).length;
+    if (j.progress.examPapers)
+      j.progress.examTopics = j.batches.reduce(
+        (n, b) =>
+          n +
+          (b.result || []).reduce(
+            (total, p) => total + (p.text.match(/^★+☆*\s+考频 \d+\/\d+/gm)?.length || 0),
+            0,
+          ),
+        0,
+      );
     j.progress.sections = j.sections.length
       ? j.sections.filter((id) => j.batches.filter((b) => b.section === id).every((b) => b.result)).length
       : this.contents(j).length;
@@ -291,7 +304,22 @@ export class StudyTasks {
       this.publish(j);
     }
     const papers = j.useExams === false ? undefined : examIndex(this.store, j.scope);
+    if (
+      j.batches.some((b) => b.result || b.examDraft) &&
+      j.progress.examPapers &&
+      (!papers ||
+        j.progress.examPapers !== papers.papers ||
+        (j.examReads && j.examReads.revision !== papers.revision) ||
+        (j.examReads?.paperIds && j.examReads.paperIds.join() !== papers.paperIds.join()))
+    )
+      throw Error("试卷范围已变化。已保留原稿，请恢复原试卷范围后继续核对");
     if (j.examReads?.revision !== papers?.revision) j.examReads = undefined;
+    if (papers)
+      j.examReads = {
+        revision: papers.revision,
+        paperIds: papers.paperIds,
+        pages: j.examReads?.pages || [],
+      };
     j.progress.examPapers = papers?.papers;
     j.progress.examPagesRead = j.examReads?.pages.length;
     const exams =
@@ -301,7 +329,7 @@ export class StudyTasks {
         j.scope.courseId!,
         papers,
         (stage, pages) => {
-          j.examReads = { revision: papers.revision, pages: [...pages] };
+          j.examReads = { revision: papers.revision, paperIds: papers.paperIds, pages: [...pages] };
           j.progress.examPagesRead = pages.size;
           show(stage);
         },
@@ -383,69 +411,93 @@ export class StudyTasks {
         let lastText = 0;
         activity("等待模型");
         try {
-          const answer = await retryAI(
-            async () => {
-              signal.throwIfAborted();
-              return this.generate({
-                prompt: prompt(),
-                study: session && {
-                  session,
-                  batch: j.supplement || !session.hasContext ? { ...batch, supply: true } : batch,
-                  texts,
-                  prompt,
-                },
-                documentId,
-                images,
-                signal,
-                settings,
-                requestId: j.progress.id + "-" + k,
-                update: ({ text, ...info }) => {
-                  if (signal.aborted || !active.live) return;
-                  if (text !== undefined) {
-                    if (Date.now() - lastText < 400 && !Object.keys(info).length) return;
-                    lastText = Date.now();
-                    const headings = [...text.matchAll(/^##\s+(.+?)\s*\[[\d,，、\s～~–—至-]+\]/gm)];
-                    info.heading = headings.at(-1)?.[1].slice(0, 65);
-                    info.drafted = headings.length;
-                    info.characters = text.trim().length;
-                  }
-                  active.live = { ...active.live, ...info };
-                  this.publish(j, false);
-                },
-                activity: (stage) => {
-                  if (stage === "发送材料" && !j.pending) {
-                    j.pending = true;
-                    this.publish(j);
-                  }
-                  activity(stage);
-                },
-                usage: (total) => {
-                  if (active.live) active.live.tokens = undefined;
-                  j.progress.tokens = (j.progress.tokens || 0) + total;
-                },
-              }).catch((error) => {
-                // Never resubmit an accepted or ambiguous request on a local timeout.
-                if (j.pending && !error?.requestRejected && !/429|rate limit|请求过于频繁/i.test(issue(error)))
-                  throw Object.assign(Error(issue(error)), { retryable: false });
-                j.pending = false;
-                throw error;
-              });
-            },
-            signal,
-            (state) => {
-              if (state) activity("正在重试 " + state.attempt + "/1");
-            },
-            { maxRetries: 1 },
-          );
-          j.pending = false;
-          activity("校对页码");
-          const parsed = parseStudy(answer.text, slices);
-          if (exams) for (const part of parsed.result) part.text = exams.format(part.text);
+          const run = (correction?: string) =>
+            retryAI(
+              async () => {
+                signal.throwIfAborted();
+                const source = correction ? new StudySession(undefined, () => {}, exams) : session;
+                return this.generate({
+                  prompt: correction || prompt(),
+                  study: source && {
+                    session: source,
+                    batch: j.supplement || !source.hasContext ? { ...batch, supply: true } : batch,
+                    texts,
+                    prompt: correction ? () => correction : prompt,
+                  },
+                  documentId,
+                  images: correction ? [] : images,
+                  signal,
+                  settings,
+                  requestId: j.progress.id + "-" + k + (correction ? "-exam" : ""),
+                  update: ({ text, ...info }) => {
+                    if (signal.aborted || !active.live) return;
+                    if (text !== undefined) {
+                      if (Date.now() - lastText < 400 && !Object.keys(info).length) return;
+                      lastText = Date.now();
+                      const headings = [...text.matchAll(/^##\s+(.+?)\s*\[[\d,，、\s～~–—至-]+\]/gm)];
+                      info.heading = headings.at(-1)?.[1].slice(0, 65);
+                      info.drafted = headings.length;
+                      info.characters = text.trim().length;
+                    }
+                    active.live = { ...active.live, ...info };
+                    this.publish(j, false);
+                  },
+                  activity: (stage) => {
+                    if (stage === "发送材料" && !j.pending) {
+                      j.pending = true;
+                      this.publish(j);
+                    }
+                    activity(correction ? "补核考频" : stage);
+                  },
+                  usage: (total) => {
+                    if (active.live) active.live.tokens = undefined;
+                    j.progress.tokens = (j.progress.tokens || 0) + total;
+                  },
+                }).catch((error) => {
+                  // Never resubmit an accepted or ambiguous request on a local timeout.
+                  if (
+                    j.pending &&
+                    !error?.requestRejected &&
+                    !/429|rate limit|请求过于频繁/i.test(issue(error))
+                  )
+                    throw Object.assign(Error(issue(error)), { retryable: false });
+                  j.pending = false;
+                  throw error;
+                });
+              },
+              signal,
+              (state) => {
+                if (state) activity("正在重试 " + state.attempt + "/1");
+              },
+              { maxRetries: 1 },
+            );
+          let parsed = batch.examDraft;
+          if (!parsed) {
+            const answer = await run();
+            j.pending = false;
+            activity("校对页码");
+            parsed = { ...parseStudy(answer.text, slices), unread: answer.unread };
+          }
+          let result = parsed.result;
+          if (exams && evidence) {
+            batch.examDraft = parsed;
+            let review = checkExamDraft(parsed.result, exams);
+            if (review.count) {
+              active.live = { pages };
+              activity("补核 " + review.count + " 个知识点的考频");
+              this.publish(j);
+              const answer = await run(review.prompt(evidence, j.request));
+              j.pending = false;
+              review.apply(answer.text);
+              review = checkExamDraft(parsed.result, exams);
+            }
+            result = review.result();
+            delete batch.examDraft;
+          }
           // A heading alone cannot prove that a requested scan was actually read.
-          batch.result = parsed.result.filter(
-            (part) => !part.pages.every((page) => answer.unread?.includes(page)),
-          );
-          batch.missing = unique([...parsed.missing, ...(answer.unread || [])]);
+          const unread = parsed.unread || [];
+          batch.result = result.filter((part) => !part.pages.every((page) => unread.includes(page)));
+          batch.missing = unique([...parsed.missing, ...unread]);
           if (batch.section && !batch.result.length) batch.missing = pages;
           for (const s of slices)
             if (s.alias) {
@@ -457,6 +509,7 @@ export class StudyTasks {
             batch.missing = unique([...batch.missing, ...pages.filter((p) => details.get(p)?.visual)]);
         } catch (error) {
           signal.throwIfAborted();
+          if (batch.examDraft) throw error;
           if (
             /context.length|context.window|too many tokens|input too long|上下文.{0,10}(超过|超限|长度)|输入过长|too large|超出上下文/i.test(
               issue(error),
@@ -538,7 +591,11 @@ export class StudyTasks {
       book.request = j.request;
       book.useExams = j.useExams;
       book.examUse = j.progress.examPapers
-        ? { papers: j.progress.examPapers, pages: j.progress.examPagesRead || 0 }
+        ? {
+            papers: j.progress.examPapers,
+            pages: j.progress.examPagesRead || 0,
+            topics: j.progress.examTopics,
+          }
         : undefined;
       book.origin = j.progress.origin;
       book.tokens = j.progress.tokens;

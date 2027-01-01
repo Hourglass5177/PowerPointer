@@ -55,6 +55,7 @@ export interface StudyExams {
 export interface StudyProgress {
   accepted?: number;
   examPapers?: number;
+  examTopics?: number;
   examPagesRead?: number;
   live?: StudyLive;
   origin?: StudyOrigin;
@@ -81,7 +82,7 @@ export interface StudyLive {
   sentAt?: number;
 }
 export interface StudyView {
-  examUse?: { papers: number; pages: number };
+  examUse?: { papers: number; pages: number; topics?: number };
   snapshot?: string;
   archives?: StudyArchive[];
   useExams?: boolean;
