@@ -1,5 +1,6 @@
 import { guideDiscussionSeed } from "./guide-conversations.ts";
 import { learningSeed } from "./learning-background.ts";
+import { explanationQuestion } from "../shared/explanation.ts";
 
 import { randomUUID } from "node:crypto";
 import type { Store } from "./store.ts";
@@ -172,7 +173,7 @@ export class ReadingService {
       title:
         input.selection.text.trim().replace(/\s+/g, " ").slice(0, 32) ||
         `第 ${input.selection.page} 页选区`,
-      draft: "",
+      draft: explanationQuestion(input.selection),
       layout: input.layout,
       createdAt: new Date().toISOString(),
     };
@@ -185,9 +186,6 @@ export class ReadingService {
     if (previous?.key === key && this.store.get("context", previous.id)) session.contextId = previous.id;
     session.contextTitle = course?.name || context.title;
     session.sourceCount = context.documentIds.length;
-    session.draft = input.selection.text
-      ? `请解释“${input.selection.text}”。`
-      : "请解释这个框选区域。";
     this.store.transaction(() => {
       if (session.contextId === context.id) this.store.put("context", context);
       this.store.put("reading", session);
@@ -213,12 +211,13 @@ export class ReadingService {
   }
   ask(id: string, question: string, requestId: string) {
     const s = this.get(id),
-      previous = this.turns(id).find((t) => t.requestId === requestId);
+      turns = this.turns(id),
+      previous = turns.find((t) => t.requestId === requestId);
     if (previous) {
       if (previous.question !== question) throw Error("重复请求内容不一致");
       return previous;
     }
-    if (this.turns(id).some((t) => activeStates.includes(t.state)))
+    if (turns.some((t) => activeStates.includes(t.state)))
       throw Error("此窗口正在回答，请等待或停止");
     const context = this.store.get<ContextSnapshot>("context", s.contextId)!;
     const selection = s.selection;
@@ -252,9 +251,12 @@ export class ReadingService {
         contextSnapshotId: context.id,
       },
     };
-    this.store.put("readingTurn", t);
-    if (s.draft.trim() === question.trim())
-      this.store.put("reading", { ...s, draft: "" });
+    const initial = !turns.length && requestId === id && s.draft === explanationQuestion(selection);
+    this.store.transaction(() => {
+      this.store.put("readingTurn", t);
+      if (initial || s.draft.trim() === question.trim())
+        this.store.put("reading", { ...s, draft: "" });
+    });
     this.notify();
     void this.execute(t);
     return t;

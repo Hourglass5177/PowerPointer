@@ -1,12 +1,12 @@
 import { ExplanationSettingsBar } from "./ExplanationSettingsBar.tsx";
-import { BufferedTextarea } from "./BufferedInput.tsx";
+import { ReadingComposer } from "./ReadingComposer.tsx";
+import { firstExplanationQuestion } from "../shared/explanation.ts";
 import { TurnStatus } from "./chat/TurnStatus.tsx";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Reader } from "./useReader.ts";
 import type { ReadingWindows as WindowsController } from "./useReadingWindows.ts";
 import {
   activeStates,
-  stateLabels,
   type ReadingSession,
 } from "../shared/types.ts";
 import { portableAnswer } from "../shared/chat.ts";
@@ -36,11 +36,9 @@ function Window({
   showSettings: boolean;
 }) {
   const frame = useRef<HTMLElement>(null);
-  const { turns, sources } = useSyncExternalStore(w.turns.subscribe, () => w.turns.get(s.id));
+  const { turns, sources, outgoing } = useSyncExternalStore(w.turns.subscribe, () => w.turns.get(s.id));
   const [layout, setLayout] = useState(s.layout),
-    [draft, setDraft] = useState(() => { try { return localStorage.getItem(`pointer-window-draft-${s.id}`) ?? s.draft; } catch { return s.draft; } }),
     [options, setOptions] = useState(false),
-    [sending, setSending] = useState(false),
     [notice, setNotice] = useState("");
   const drag = useRef<{
       x: number;
@@ -51,30 +49,18 @@ function Window({
       height: number;
       resize: boolean;
     } | null>(null),
-    timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined),
-    latestDraft = useRef(draft),
     latestLayout = useRef(layout),
-    alive = useRef(true),
-    busy = useRef(false);
+    alive = useRef(true);
   const scrollToLatest = useRef(() => {});
-  const composition = useRef(false),
-    compositionEnd = useRef(0);
-  const pendingDraft = useRef<string | undefined>(draft !== s.draft ? draft : undefined);
-  useEffect(() => { if (pendingDraft.current !== undefined) void w.patch(s.id, {draft: pendingDraft.current}).catch(() => {}); }, [s.id]);
-  useEffect(() => {
-    if (pendingDraft.current !== undefined) {
-      if (s.draft === pendingDraft.current) { pendingDraft.current = undefined; try { localStorage.removeItem(`pointer-window-draft-${s.id}`); } catch {} }
-      return;
-    }
-    if (!composition.current && !busy.current) setDraft(s.draft);
-  }, [s.draft]);
-  latestDraft.current = draft;
+  const sending = !!outgoing && !outgoing.error;
+  useLayoutEffect(() => {
+    if (outgoing && !outgoing.error) scrollToLatest.current();
+  }, [outgoing]);
   if (!drag.current) latestLayout.current = layout;
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
-      clearTimeout(timer.current);
     };
   }, []);
   useLayoutEffect(() => {
@@ -186,58 +172,14 @@ function Window({
   };
   const active = turns.find((t) => activeStates.includes(t.state));
   const model = selectedModel(r.models, s.settings, r.ai.config?.preferences.defaultConnectionId);
-  const saveDraft = (value: string) => {
-    if (w.isClosed(s.id)) return;
-    w.noteDraft(s.id, value);
-    try { localStorage.setItem(`pointer-window-draft-${s.id}`, value); } catch {}
-    pendingDraft.current = value;
-    latestDraft.current = value;
-    setDraft(value);
-    clearTimeout(timer.current);
-    timer.current = setTimeout(
-      () =>
-        void w
-          .patch(s.id, { draft: value })
-          .catch((e) => alive.current && setNotice(e.message)),
-      220,
-    );
-  };
-  const send = async (text = latestDraft.current) => {
-    if (!text.trim() || active || busy.current || w.openingIds.has(s.id)) return;
-    if (!r.requireAI()) return;
-    if (!model) { setNotice("模型不可用，请先在顶部选择模型。"); return; }
-    busy.current = true;
-    setSending(true);
+  const send = (question: string, retryId?: string) => {
+    if (active || sending || !w.connected) return false;
+    if (!model) { setNotice("模型不可用，请先在顶部选择模型。"); return false; }
     setNotice("");
-    w.clearOpeningError(s.id);
-    clearTimeout(timer.current);
-    const key = `pointer-send-${s.id}`;
-    let request: { question: string; id: string } | undefined;
-    try {
-      request = JSON.parse(sessionStorage.getItem(key) || "null");
-    } catch {}
-    if (request?.question !== text.trim())
-      request = { question: text.trim(), id: crypto.randomUUID() };
-    sessionStorage.setItem(key, JSON.stringify(request));
-    try {
-      await w.patch(s.id, { draft: text, settings: s.settings });
-      await w.ask(s.id, request.question, request.id);
-      scrollToLatest.current();
-      sessionStorage.removeItem(key);
-      if (latestDraft.current === text) {
-        try { localStorage.setItem(`pointer-window-draft-${s.id}`, ""); } catch {}
-        pendingDraft.current = ""; latestDraft.current = "";
-        setDraft("");
-        await w.patch(s.id, { draft: "" });
-      }
-    } catch (e: any) {
-      if (e.status) sessionStorage.removeItem(key);
-      if (alive.current) setNotice(e.message);
-    } finally {
-      busy.current = false;
-      if (alive.current) setSending(false);
-    }
+    return w.ask(s.id, question, retryId);
   };
+  const questionText = (question: string, index: number) =>
+    index === 0 ? firstExplanationQuestion(s.selection, question) : question;
   return (
     <>
     <section ref={frame}
@@ -383,7 +325,7 @@ function Window({
                 {s.settings.webSearch ? " · 联网" : ""}
               </div>
               <button
-                disabled={!!active}
+                disabled={!!active || sending}
                 onClick={() =>
                   r.guard(async () => {
                     await w.promote(s.id);
@@ -437,12 +379,12 @@ function Window({
                 />
               </button>
             )}
-            {turns.length === 0 && (
+            {!outgoing && turns.length === 0 && (
               <p className="chat-muted">已保留选区。点击下方发送开始解释。</p>
             )}
             {turns.map((t, i) => (
-              <article className="reading-turn" key={t.id}>
-                {i > 0 && <div className="reading-question">{t.question}</div>}
+              <article className="reading-turn" key={t.requestId || t.id}>
+                <div className="reading-question">{questionText(t.question, i)}</div>
                 <div
                   className="answer answer-v2"
                   onContextMenu={(e) => {
@@ -513,7 +455,7 @@ function Window({
                 {t.state === "completed" && <button className="reading-copy" onClick={() => requestSaveAnswer(t.id, "readingTurn")}>存为笔记</button>}
                 {t.state === "completed" && <details className="popover reading-background-action"><summary aria-label="解释窗更多操作"><Icon name="more" size={16} /></summary><div className="popover-panel"><ShareBackground turn={t} kind="readingTurn" /></div></details>}
                 {i === turns.length - 1 &&
-                  !active &&
+                  !active && !outgoing &&
                   ["stopped", "failed", "paused", "unknown"].includes(t.state) && (
                     <div className="reading-suggestions">
                       {["stopped", "failed", "paused", "unknown"].includes(t.state) && (
@@ -525,66 +467,28 @@ function Window({
                   )}
               </article>
             ))}
-          </ReadingScroll>
-          <div className="reading-composer">
-            {(notice || w.openingErrors[s.id]) && <div role="status">{notice || w.openingErrors[s.id]}</div>}
-            {!w.connected && (
-              <div role="status">连接中断，正在恢复。不会重复发送。</div>
+            {outgoing && (
+              <article className="reading-turn" key={outgoing.requestId}>
+                <div className="reading-question">{questionText(outgoing.question, turns.length)}</div>
+                {outgoing.error ? (
+                  <div className="reading-suggestions">
+                    <span className="turn-error" role="alert">{outgoing.error}</span>
+                    <button disabled={!!active || !w.connected}
+                      onClick={() => send(outgoing.question, outgoing.requestId)}>重新发送</button>
+                  </div>
+                ) : (
+                  <div className="message-status turn-progress">
+                    <div className="turn-progress-line">
+                      <span role="status"><span className="status-dot" />正在发送</span>
+                    </div>
+                  </div>
+                )}
+              </article>
             )}
-            <div>
-              <BufferedTextarea
-                aria-label="解释窗追问"
-                value={draft}
-                placeholder="继续提问…"
-                onChange={(e) => saveDraft(e.target.value)}
-                onBlur={() => {
-                  clearTimeout(timer.current);
-                  void w
-                    .patch(s.id, { draft: latestDraft.current })
-                    .catch(() => {});
-                }}
-                onCompositionStart={() => (composition.current = true)}
-                onCompositionEnd={() => {
-                  composition.current = false;
-                  compositionEnd.current = Date.now();
-                }}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.repeat &&
-                    !composition.current &&
-                    !e.nativeEvent.isComposing &&
-                    e.keyCode !== 229 &&
-                    Date.now() - compositionEnd.current > 100
-                  ) {
-                    e.preventDefault();
-                    void send();
-                  }
-                }}
-              />
-              {active ? (
-                <button
-                  aria-label="停止解释"
-                  onClick={() =>
-                    r.guard(() =>
-                      api(`/turns/${active.id}/stop`, { method: "POST" }),
-                    )
-                  }
-                >
-                  <Icon name="stop" size={16} />
-                </button>
-              ) : (
-                <button
-                  aria-label="发送解释窗问题"
-                  disabled={!draft.trim() || sending || !w.connected || w.openingIds.has(s.id)}
-                  onClick={() => void send()}
-                >
-                  <Icon name="send" size={17} />
-                </button>
-              )}
-            </div>
-          </div>
+          </ReadingScroll>
+          <ReadingComposer session={s} controller={w} active={active} sending={sending}
+            initial={!!outgoing && !turns.length} send={send} notice={notice}
+            stop={() => active && r.guard(() => api(`/turns/${active.id}/stop`, { method: "POST" }))} />
           {!narrow && (
             <button
               className="reading-resize"
@@ -611,7 +515,7 @@ function Window({
       )}
     </section>
     <ExplanationSettingsBar r={r} value={s.settings} onChange={settings => { setNotice(""); void w.patch(s.id,{settings}).catch(e=>setNotice(e.message)); }}
-      anchor={frame} owner={s.id} visible={front && !layout.minimized && showSettings} positionKey={`${left}:${top}:${width}`} active={!!active} disabled={w.openingIds.has(s.id)} />
+      anchor={frame} owner={s.id} visible={front && !layout.minimized && showSettings} positionKey={`${left}:${top}:${width}`} active={!!active} disabled={sending} />
     </>
   );
 }

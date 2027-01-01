@@ -371,6 +371,22 @@ test("递归解释快照：排除未完成/未来/兄弟讨论，父窗关闭后
     f.close();
   }
 });
+test("右键首问直接提交补充要求，清空默认草稿且重试保留下一条草稿", () => {
+  const f = fixture();
+  try {
+    const window = f.make();
+    const question = window.draft + "\n\n补充要求：请举一个例子";
+    const first = f.reading.ask(window.id, question, window.id);
+    assert.equal(first.question, question);
+    assert.equal(f.reading.get(window.id).draft, "");
+    f.reading.patch(window.id, { draft: "下一条草稿" });
+    assert.equal(f.reading.ask(window.id, question, window.id).id, first.id);
+    assert.equal(f.reading.get(window.id).draft, "下一条草稿");
+    assert.equal(f.executed.length, 1);
+  } finally {
+    f.close();
+  }
+});
 test("临时窗发送幂等、关闭取消、重启保留位置草稿但不重放请求", () => {
   const f = fixture();
   try {

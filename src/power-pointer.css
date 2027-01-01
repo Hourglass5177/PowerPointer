@@ -206,9 +206,9 @@
   padding-top: 14px;
 }
 .reading-question {
-  font-size: calc(var(--chat-font-size, 16px) * 0.75);
+  font-size: calc(var(--chat-font-size, 16px) * 0.875);
   line-height: 1.55;
-  color: #79675a;
+  color: #594537;
   background: #f6f3f0;
   border-radius: var(--radius);
   padding: 7px 9px;

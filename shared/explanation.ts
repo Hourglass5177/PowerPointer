@@ -10,7 +10,14 @@ export function readExplanationSettings(storage: Pick<Storage, "getItem">): AISe
     return Object.keys(result).length ? result : undefined;
   } catch { return; }
 }
+const promptSeparator = "\n\n补充要求：";
 export function explanationQuestion(selection: Pick<SelectionRef, "text">, prompt = "") {
   const question = selection.text?.trim() ? `请解释“${selection.text}”。` : "请解释这个选框区域。";
-  return prompt.trim() ? `${question}\n\n补充要求：${prompt.trim()}` : question;
+  return prompt.trim() ? question + promptSeparator + prompt.trim() : question;
+}
+
+/** The selection already appears in the popup. Keep the model's full question for retries. */
+export function firstExplanationQuestion(selection: Pick<SelectionRef, "text">, question: string) {
+  const prefix = explanationQuestion(selection) + promptSeparator;
+  return question.startsWith(prefix) ? question.slice(prefix.length) : question;
 }
