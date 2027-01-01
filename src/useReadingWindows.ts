@@ -1,6 +1,7 @@
 import { explanationQuestion, explanationSettingsKey, readExplanationSettings } from "../shared/explanation.ts";
 import { ReadingClosures, type ClosingWindow } from "./readingClose.ts";
 import { ReadingEdits } from "./readingEdits.ts";
+import { ReadingTurns } from "./readingTurns.ts";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api.ts";
 import { subscribeLive } from "./liveEvents.ts";
@@ -18,7 +19,7 @@ import { currentModel, selectedModel, defaultEffort } from "../shared/ai.ts";
 import type { PointerRequest } from "./selection.ts";
 export function useReadingWindows(r: Reader) {
   const [sessions, setSessions] = useState<ReadingSession[]>([]),
-    [turns, setTurns] = useState<Turn[]>([]),
+    [turns] = useState(() => new ReadingTurns()),
     [focused, setFocused] = useState("");
   const [notesVersion, setNotesVersion] = useState(0);
   const [connected, setConnected] = useState(true),
@@ -52,31 +53,34 @@ export function useReadingWindows(r: Reader) {
     (id, branch) => api(`/reading/${id}${branch ? "?branch=true" : ""}`, {method: "DELETE"}),
     () => {
       setSessions(ss => ss.filter(s => !closed.current.has(s.id)));
-      setTurns(ts => ts.filter(t => !closed.current.has(t.readingSessionId!)));
       setFocused(id => closed.current.has(id) ? "" : id);
       setCloseFailures([...closer.current!.jobs.values()].filter(job => job.error));
       for (const target of closed.current) {
+        turns.forget(target);
         queues.current.delete(target); initialRequests.current.delete(target); edits.current.forget(target); draftIntent.current.delete(target);
         try { sessionStorage.removeItem(`pointer-send-${target}`); localStorage.removeItem(`pointer-window-draft-${target}`); } catch {}
       }
     }, sessionStorage);
   useEffect(() => { if (r.ready) closer.current!.resume(); }, [r.ready]);
-  const readState = (value: {
+  type ReadingState = {
     sessions: ReadingSession[];
     turns: Turn[];
     courses?: Course[];
     cleanup?: { id: string; error?: string }[];
     knowledge?: typeof knowledgeProgress;
     notesVersion?: number;
-  }) => {
-    setSessions(value.sessions.filter(s => !closed.current.has(s.id)).map(s => edits.current.merge(s)));
-    setTurns(
-      closed.current.size ? value.turns.filter((t) => !closed.current.has(t.readingSessionId!)) : value.turns,
-    );
-    if (value.courses) r.setCourses(value.courses);
-    if (value.cleanup) setCleanup(value.cleanup);
-    if (value.knowledge) setKnowledgeProgress(value.knowledge);
-    if (value.notesVersion !== undefined) setNotesVersion(value.notesVersion);
+  };
+  const snapshot = useRef<ReadingState | undefined>(undefined);
+  const readState = (value: ReadingState) => {
+    const previous = snapshot.current;
+    snapshot.current = value;
+    if (value.sessions !== previous?.sessions)
+      setSessions(value.sessions.filter(s => !closed.current.has(s.id)).map(s => edits.current.merge(s)));
+    if (value.turns !== previous?.turns) turns.replace(value.turns, closed.current);
+    if (value.courses && value.courses !== previous?.courses) r.setCourses(value.courses);
+    if (value.cleanup && value.cleanup !== previous?.cleanup) setCleanup(value.cleanup);
+    if (value.knowledge && value.knowledge !== previous?.knowledge) setKnowledgeProgress(value.knowledge);
+    if (value.notesVersion !== undefined && value.notesVersion !== previous?.notesVersion) setNotesVersion(value.notesVersion);
   };
   useEffect(() => {
     if (!r.ready) return;
@@ -142,8 +146,7 @@ export function useReadingWindows(r: Reader) {
       method: "POST",
       body: JSON.stringify({ question, requestId }),
     });
-    if (!closed.current.has(id))
-      setTurns((ts) => (ts.some((x) => x.id === t.id) ? ts : [...ts, t]));
+    if (!closed.current.has(id)) turns.add(id, t);
     return t;
   };
   const open = async (request: PointerRequest, options: { settings: AISettings; prompt?: string; requestId: string; onCreated?: () => void }) => {

@@ -1,17 +1,17 @@
 import { ExplanationSettingsBar } from "./ExplanationSettingsBar.tsx";
 import { BufferedTextarea } from "./BufferedInput.tsx";
 import { TurnStatus } from "./chat/TurnStatus.tsx";
-import { useEffect, useLayoutEffect, useRef, useState, useMemo } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Reader } from "./useReader.ts";
 import type { ReadingWindows as WindowsController } from "./useReadingWindows.ts";
 import {
   activeStates,
   stateLabels,
   type ReadingSession,
-  type Turn,
 } from "../shared/types.ts";
-import { sourceMap, portableAnswer } from "../shared/chat.ts";
-import { RichAnswer } from "./RichAnswer.tsx";
+import { portableAnswer } from "../shared/chat.ts";
+import { ReadingAnswer } from "./ReadingAnswer.tsx";
+import { ReadingScroll } from "./ReadingScroll.tsx";
 import { requestPointer, selectedOrBlock, returnToGuide } from "./selection.ts";
 import { api, renderUrl } from "./api.ts";
 import { Icon } from "./controls.tsx";
@@ -21,7 +21,6 @@ import { ReadingSeedLabel } from "./ReadingSeedLabel.tsx";
 import { ShareBackground } from "./ShareBackground.tsx";
 function Window({
   session: s,
-  turns: allTurns,
   controller: w,
   r,
   front,
@@ -29,7 +28,6 @@ function Window({
   showSettings,
 }: {
   session: ReadingSession;
-  turns: Turn[];
   controller: WindowsController;
   r: Reader;
   hideSettings?: boolean;
@@ -38,7 +36,7 @@ function Window({
   showSettings: boolean;
 }) {
   const frame = useRef<HTMLElement>(null);
-  const turns = useMemo(() => allTurns.filter(t => t.readingSessionId === s.id), [allTurns, s.id]);
+  const { turns, sources } = useSyncExternalStore(w.turns.subscribe, () => w.turns.get(s.id));
   const [layout, setLayout] = useState(s.layout),
     [draft, setDraft] = useState(() => { try { return localStorage.getItem(`pointer-window-draft-${s.id}`) ?? s.draft; } catch { return s.draft; } }),
     [options, setOptions] = useState(false),
@@ -58,9 +56,8 @@ function Window({
     latestLayout = useRef(layout),
     alive = useRef(true),
     busy = useRef(false);
-  const scroll = useRef<HTMLDivElement>(null),
-    follow = useRef(true),
-    composition = useRef(false),
+  const scrollToLatest = useRef(() => {});
+  const composition = useRef(false),
     compositionEnd = useRef(0);
   const pendingDraft = useRef<string | undefined>(draft !== s.draft ? draft : undefined);
   useEffect(() => { if (pendingDraft.current !== undefined) void w.patch(s.id, {draft: pendingDraft.current}).catch(() => {}); }, [s.id]);
@@ -187,13 +184,8 @@ function Window({
       saveLayout(latestLayout.current);
     }
   };
-  const active = turns.find((t) => activeStates.includes(t.state)),
-    sources = useMemo(() => sourceMap(turns), [turns]);
+  const active = turns.find((t) => activeStates.includes(t.state));
   const model = selectedModel(r.models, s.settings, r.ai.config?.preferences.defaultConnectionId);
-  useLayoutEffect(() => {
-    if (follow.current && scroll.current)
-      scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [turns]);
   const saveDraft = (value: string) => {
     if (w.isClosed(s.id)) return;
     w.noteDraft(s.id, value);
@@ -230,6 +222,7 @@ function Window({
     try {
       await w.patch(s.id, { draft: text, settings: s.settings });
       await w.ask(s.id, request.question, request.id);
+      scrollToLatest.current();
       sessionStorage.removeItem(key);
       if (latestDraft.current === text) {
         try { localStorage.setItem(`pointer-window-draft-${s.id}`, ""); } catch {}
@@ -237,7 +230,6 @@ function Window({
         setDraft("");
         await w.patch(s.id, { draft: "" });
       }
-      follow.current = true;
     } catch (e: any) {
       if (e.status) sessionStorage.removeItem(key);
       if (alive.current) setNotice(e.message);
@@ -411,15 +403,7 @@ function Window({
               </button>
             </div>
           )}
-          <div
-            ref={scroll}
-            className="reading-scroll"
-            onScroll={(e) => {
-              const el = e.currentTarget;
-              follow.current =
-                el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-            }}
-          >
+          <ReadingScroll latest={scrollToLatest}>
             {s.selection.guideRevisionId && <blockquote className="guide-window-quote">{s.selection.text}</blockquote>}
             {s.selection.rect && (
               <button
@@ -482,8 +466,9 @@ function Window({
                     });
                   }}
                 >
-                  <RichAnswer
+                  <ReadingAnswer
                     text={t.answer}
+                    streaming={t.state === "generating" && (!narrow || front)}
                     sources={sources}
                     navigate={r.navigateSource}
                   />
@@ -540,7 +525,7 @@ function Window({
                   )}
               </article>
             ))}
-          </div>
+          </ReadingScroll>
           <div className="reading-composer">
             {(notice || w.openingErrors[s.id]) && <div role="status">{notice || w.openingErrors[s.id]}</div>}
             {!w.connected && (
@@ -657,7 +642,6 @@ export function ReadingWindows({
         <Window
           key={s.id}
           session={s}
-          turns={w.turns}
           controller={w}
           r={r}
           front={s.id === focused}

@@ -28,8 +28,9 @@ export function ExplanationSettingsBar({r, value, onChange, anchor, owner, visib
       setPosition(old => old.left === next.left && old.top === next.top && old.width === next.width ? old : next);
     };
     measure(); const observer = new ResizeObserver(measure); if (anchor.current) observer.observe(anchor.current);
-    window.addEventListener("resize", measure); window.addEventListener("scroll", measure, true);
-    return () => { observer.disconnect(); window.removeEventListener("resize", measure); window.removeEventListener("scroll", measure, true); };
+    // The window is fixed. Scrolling its answer doesn't move this anchor.
+    window.addEventListener("resize", measure);
+    return () => { observer.disconnect(); window.removeEventListener("resize", measure); };
   }, [visible, positionKey, anchor, !!layout]);
   useEffect(() => {
     if (!menu) return;
