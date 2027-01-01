@@ -254,7 +254,7 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
 
   const review = panel === "compare" && p?.state === "review";
   const timeline = panel === "timeline" && !!parts.length;
-  const { capture } = useReadingPosition({
+  const { capture, goToSection } = useReadingPosition({
     root: scroll,
     key: posKey,
     active:
@@ -263,13 +263,8 @@ export function StudyPane({ r, notes, defaults, wide, narrow, onWide, onNavigate
     onSection: setCurrent,
   });
   const go = (id: string) => {
+    goToSection(id);
     if (!wide) setPanel(undefined);
-    setCurrent(id);
-    requestAnimationFrame(() =>
-      scroll.current
-        ?.querySelector<HTMLElement>('[data-study-section="' + id + '"]')
-        ?.scrollIntoView({ block: "start" }),
-    );
   };
   const navigate = useCallback(
     (page: number, documentId?: string, rect?: Rect, rects?: Rect[]) => {

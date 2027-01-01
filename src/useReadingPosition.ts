@@ -75,7 +75,9 @@ export function useReadingPosition({ root, key, active, layout, end, onSection, 
   const follow = useRef(false);
   const lastEnd = useRef(end);
   const take = useRef<() => void>(() => {});
+  const jump = useRef<(id: string) => void>(() => {});
   const capture = useCallback(() => take.current(), []);
+  const goToSection = useCallback((id: string) => jump.current(id), []);
   const latest = useCallback(() => {
     const el = root.current;
     if (!el?.clientHeight) return;
@@ -109,8 +111,16 @@ export function useReadingPosition({ root, key, active, layout, end, onSection, 
     };
     const sections = () => el.querySelectorAll<HTMLElement>(chat ? ".chat-turn" : "[data-study-section]");
     const idOf = (node: HTMLElement) => node.dataset.studySection || node.id;
+    const section = (id: string) => Array.from(sections()).find((node) => idOf(node) === id);
+    const record = (next: Position) => {
+      position = next;
+      recent.set(key, next);
+      info(next.id);
+      clearTimeout(timer);
+      timer = window.setTimeout(save, 300);
+    };
     const remember = () => {
-      if (!el.clientHeight) return;
+      if (!el.clientHeight || (!chat && position && restoredTop === el.scrollTop)) return;
       const top = el.getBoundingClientRect().top;
       const items = sections();
       const node = items[Math.min(items.length - 1, firstVisible(items, top + 10))];
@@ -118,26 +128,22 @@ export function useReadingPosition({ root, key, active, layout, end, onSection, 
       const parts = node.querySelectorAll<HTMLElement>(blocks);
       const index = node.getBoundingClientRect().top >= top - 8 ? -1 : firstVisible(parts, top + 6);
       const target = parts[index] || node;
-      position = {
+      record({
         id: idOf(node),
         top: el.scrollTop,
         item: target === node ? -1 : index,
         offset: target.getBoundingClientRect().top - top,
         end: follow.current ? lastEnd.current : undefined,
-      };
-      recent.set(key, position);
-      info(position.id);
-      clearTimeout(timer);
-      timer = window.setTimeout(save, 300);
+      });
     };
     const restore = () => {
       if (!el.clientHeight) return;
       if (follow.current) el.scrollTop = el.scrollHeight;
       else if (position) {
         const saved = position;
-        const node = Array.from(sections()).find((n) => idOf(n) === saved.id);
+        const node = section(saved.id);
         if (node) {
-          const target = node.querySelectorAll<HTMLElement>(blocks)[saved.item] || node;
+          const target = saved.item < 0 ? node : node.querySelectorAll<HTMLElement>(blocks)[saved.item] || node;
           const diff = target.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.offset;
           if (Math.abs(diff) > 0.5) el.scrollTop += diff;
         } else el.scrollTop = saved.top || 0;
@@ -154,17 +160,42 @@ export function useReadingPosition({ root, key, active, layout, end, onSection, 
     take.current = remember;
     // content-visibility:auto gives offscreen sections an estimated height.
     // Lay out the bookmarked section before the browser clamps scrollTop.
-    const target = !chat && position && Array.from(sections()).find((n) => idOf(n) === position?.id);
-    if (target) target.style.contentVisibility = "visible";
-    restore();
     let settle = 0;
-    if (target)
+    let pending: HTMLElement | undefined;
+    const release = () => {
+      cancelAnimationFrame(settle);
+      pending?.style.removeProperty("content-visibility");
+      pending = undefined;
+    };
+    const reveal = (node: HTMLElement) => {
+      release();
+      pending = node;
+      node.style.contentVisibility = "visible";
+      restore();
       settle = requestAnimationFrame(() => {
         settle = requestAnimationFrame(() => {
-          target.style.removeProperty("content-visibility");
+          release();
           restore();
         });
       });
+    };
+    if (!chat) {
+      jump.current = (id) => {
+        const node = section(id);
+        if (!node) return;
+        // ResizeObserver can run before the scroll event when a new section
+        // lays out. It must already have the selected heading as its anchor.
+        const offset = (parseFloat(getComputedStyle(el).scrollPaddingTop) || 0) +
+          (parseFloat(getComputedStyle(node).scrollMarginTop) || 0);
+        const next = { id, item: -1, offset, top: el.scrollTop };
+        record(next);
+        reveal(node);
+        next.top = el.scrollTop;
+      };
+    }
+    const target = !chat && position && section(position.id);
+    if (target) reveal(target);
+    else restore();
     if (!position) remember();
     const observer = new ResizeObserver(restore);
     observer.observe(el);
@@ -175,11 +206,11 @@ export function useReadingPosition({ root, key, active, layout, end, onSection, 
       el.removeEventListener("scroll", moved);
       window.removeEventListener("pagehide", save);
       observer.disconnect();
-      cancelAnimationFrame(settle);
-      if (target) target.style.removeProperty("content-visibility");
+      release();
       clearTimeout(timer);
       save();
       take.current = () => {};
+      jump.current = () => {};
     };
   }, [root, key, active, layout, onSection, onBottom]);
 
@@ -188,5 +219,5 @@ export function useReadingPosition({ root, key, active, layout, end, onSection, 
     if (active && follow.current && end !== undefined) latest();
   }, [active, end, latest]);
 
-  return { capture, latest };
+  return { capture, latest, goToSection };
 }

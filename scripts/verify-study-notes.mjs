@@ -180,16 +180,14 @@ const live = attachLiveEvents(server, {
       return {
         event: "other-book",
         snapshot: () => ({
-          parts: [
-            {
-              id: "layer",
-              version: "one",
-              pages: [1],
-              text: longText("分层"),
-              clips: [],
-              title: "另一章的主笔记",
-            },
-          ],
+          parts: Array.from({ length: 6 }, (_, i) => ({
+            id: "layer-" + i,
+            version: "one",
+            pages: [1],
+            text: longText("分层"),
+            clips: [],
+            title: i ? "分层 " + i : "另一章的主笔记",
+          })),
           missing: [],
           proposals: [],
           preview: [],
@@ -375,6 +373,24 @@ try {
   const openFile = async (file) => page.locator(".sidebar-files button").filter({ hasText: file.name }).click();
   await openFile(otherDoc);
   await page.getByText("另一章的主笔记").waitFor();
+  // The last section still has an estimated height on the first click.
+  await click("笔记目录");
+  await page.locator(".study-contents button").last().click();
+  const checkSection = async () => {
+    const offset = await page.locator(study).evaluate(async (el) => {
+      for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+      const target = el.querySelector('[data-study-section="layer-5"]');
+      return target.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    });
+    assert.ok(offset >= 0 && offset < 40, "Section offset: " + offset);
+  };
+  await checkSection();
+  await switchTo("对话");
+  await switchTo("笔记");
+  await checkSection();
+  await click("笔记目录");
+  assert.equal(await page.locator(".study-contents [aria-current]").textContent(), "分层 5");
+  await click("笔记目录");
   await scrollTo(study, 714);
   await page.evaluate(() => {
     window.loadingFlashes = [];
